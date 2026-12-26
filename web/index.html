@@ -1,0 +1,351 @@
+<!doctype html><html lang="ja"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentTheater · 共同鑑賞</title><link rel="stylesheet" href="/css/base.css">
+<link rel="stylesheet" href="/css/theater.css">
+<body>
+<main id="appMain" class="theater">
+  <header class="topbar">
+    <div class="brand"><img id="brandLogo" class="brand-logo" src="/assets/logo.png" alt="AgentTheater" width="2172" height="724"></div>
+    <nav class="media-nav" aria-label="動画選択">
+      <button id="fileTrigger" class="file-trigger" type="button" aria-haspopup="dialog" aria-controls="fileModal">
+        <span class="file-trigger-label">動画</span>
+        <span id="selectedFileName" class="file-trigger-name">動画ファイルを選択してください</span>
+      </button>
+    </nav>
+    <div class="status-group" aria-live="polite">
+      <span id="net" class="badge" data-state="idle">接続中</span>
+      <span id="phase" class="badge" data-state="idle">停止</span>
+      <span id="status" class="status-text">未選択</span>
+      <output id="clock" class="clock">00:00:00 / 00:00:00</output>
+    </div>
+  </header>
+
+  <section id="panel" class="workspace">
+    <div id="stage" class="stage">
+      <div id="videoPane" class="video-pane" data-video-state="empty">
+        <div class="video-frame">
+          <video id="video" playsinline preload="metadata"></video>
+          <div id="videoOverlay" class="video-overlay" aria-live="polite">
+            <p id="videoOverlayText" class="video-overlay-text">動画ファイルを選択してください</p>
+          </div>
+        </div>
+      </div>
+      <div id="splitter" class="splitter" role="separator" aria-orientation="vertical"
+           aria-label="動画とコメント欄の幅を調整" aria-valuemin="50" aria-valuemax="82" aria-valuenow="72"
+           tabindex="0" title="ドラッグして幅を調整（ダブルクリックで初期幅に戻す）"></div>
+      <aside id="commentPane" class="comment-pane" aria-label="Muse のコメント">
+        <div class="comment-head">
+          <h2>Muse</h2>
+          <span id="commentCount" class="comment-count">0件</span>
+        </div>
+        <div id="commentMissedNotice" class="comment-missed" role="status" hidden></div>
+        <div id="comments" class="comments-list" aria-live="polite">
+          <p class="comment-empty">まだコメントはありません。動画を再生して共同鑑賞を開始すると、バッチごとに感想が表示されます。</p>
+        </div>
+        <button id="jumpLatest" class="jump-latest" type="button" hidden>新着コメント ↓</button>
+      </aside>
+    </div>
+
+    <section id="joint" class="controls-bar" aria-label="共同鑑賞コントロール">
+      <div class="controls-row">
+        <label>解析音声
+          <select id="track">
+            <option value="0">音声 0</option>
+            <option value="1" disabled>音声 1</option>
+          </select>
+        </label>
+        <label id="commentaryModeWrap" class="compact-field">Museの発話モード
+          <select id="commentaryMode">
+            <option value="lively">感想多め</option>
+            <option value="natural" selected>自然に</option>
+            <option value="reserved">控えめ</option>
+          </select>
+        </label>
+        <label id="commentaryStyleWrap" class="compact-field">発話スタイル
+          <select id="commentaryStyle">
+            <option value="per_scene" selected>場面ごと</option>
+            <option value="running">実況寄り</option>
+          </select>
+        </label>
+        <button id="workInfoBtn" class="btn-secondary" type="button" aria-haspopup="dialog" aria-controls="workInfoModal">作品情報</button>
+        <span id="connMode" class="badge" data-state="idle">モックモード</span>
+        <div class="action-buttons">
+          <button id="begin" type="button" disabled>共同鑑賞開始</button>
+          <button id="stop" type="button" disabled>停止</button>
+        </div>
+        <p id="mode" class="mode-text">モック · 外部送信なし（UUID 空欄）</p>
+      </div>
+
+      <div id="liveControls" class="uuid-controls">
+        <div class="uuid-row">
+          <label class="uuid-field" for="side">
+            送信先サイドチャット UUID
+            <input id="side" type="text" size="42" maxlength="36"
+                   placeholder="空欄＝モック ／ サイドチャット UUID（小文字36文字）"
+                   autocomplete="off" spellcheck="false">
+          </label>
+          <button id="approveTargetBtn" class="btn-secondary" type="button" aria-haspopup="dialog" aria-controls="approvalModal" hidden>送信先を承認</button>
+          <span id="approvalStatus" class="approval-status"></span>
+        </div>
+        <p id="sdkNote" class="sdk-note">空欄ならモックモード、正常形式の UUID 入力で Muse 接続モードになります（入力だけでは送信・実在確認を行いません）。SDK では入力 ID がサイドチャットか・実在するかを事前判定できないため、必ず対象のサイドチャット UUID を確認してください（メインチャット ID 不可）。</p>
+      </div>
+
+      <section id="quarantineBox" class="quarantine-box" role="alert" aria-live="assertive" hidden>
+        <p id="quarantineLead" class="quarantine-lead">Museへのメッセージが届いたか確認できませんでした。すでに届いている可能性があるため、自動再送を停止しています。</p>
+        <div id="quarantineMeta" class="quarantine-meta"></div>
+        <div id="quarantineReleaseArea" class="quarantine-release">
+          <label class="checkbox-label">
+            <input id="releaseAckCheck" type="checkbox">
+            <span>前回の内容は既に Muse へ届いている可能性があり、解除しても自動再送されず届いたかどうかは分からないまま進むことを確認しました。</span>
+          </label>
+          <div class="quarantine-actions">
+            <button id="releaseQuarantineBtn" class="btn-danger" type="button" disabled>この宛先の隔離を解除する</button>
+            <button id="refreshTargetBtn" class="btn-secondary" type="button">宛先状態を再確認</button>
+            <button id="newSessionBtn" class="btn-secondary" type="button" hidden>新しいセッションを作成</button>
+          </div>
+          <p id="quarantineError" class="alert" role="alert"></p>
+        </div>
+      </section>
+
+      <div id="error" class="alert" role="alert"></div>
+      <p id="jointError" class="alert" role="alert"></p>
+    </section>
+
+    <details id="debugPanel" class="debug-panel">
+      <summary>診断情報（詳細・デバッグ）</summary>
+      <div class="debug-body">
+        <div id="positions" class="positions-grid"></div>
+        <div class="monitor-head">
+          <span>同期モニター / セッション情報</span>
+          <a id="watch" hidden target="_blank" rel="noopener">別タブで監視</a>
+        </div>
+        <pre id="info"></pre>
+        <div id="diagSection" class="diag-section" hidden>
+          <div class="monitor-head">
+            <span>Core 診断ログ</span>
+          </div>
+          <pre id="diagLog" class="diag-log"></pre>
+        </div>
+      </div>
+    </details>
+  </section>
+</main>
+
+<div id="fileModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="fileModalTitle" hidden>
+  <div class="modal-dialog">
+    <div class="modal-header">
+      <h2 id="fileModalTitle">動画ファイルを選択</h2>
+      <div class="modal-header-actions">
+        <button id="rescanBtn" class="btn-secondary" type="button">再探索</button>
+        <button id="fileModalClose" class="btn-secondary" type="button" aria-label="閉じる">閉じる</button>
+      </div>
+    </div>
+
+    <div class="modal-nav">
+      <button id="parentDirBtn" class="btn-secondary" type="button" disabled>親フォルダへ</button>
+      <div id="dirBreadcrumbs" class="breadcrumbs" aria-label="現在の探索フォルダ"></div>
+    </div>
+
+    <div class="modal-filters">
+      <input id="fileFilter" type="search" placeholder="ファイル名で絞り込み（部分一致・日本語対応）" autocomplete="off">
+      <label class="checkbox-label">
+        <input id="recursiveSearch" type="checkbox">
+        サブフォルダも探索する
+      </label>
+    </div>
+
+    <p id="modalError" class="alert" role="alert"></p>
+
+    <div class="modal-body">
+      <div id="folderSection" class="folder-section">
+        <div id="folderList" class="folder-list" aria-label="サブフォルダ"></div>
+      </div>
+      <div class="file-table-wrap">
+        <table class="file-table">
+          <thead>
+            <tr>
+              <th id="thSortName" scope="col" aria-sort="none">
+                <button id="sortName" class="sort-btn" type="button">
+                  <span>ファイル名</span><span id="indSortName" class="sort-ind" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th id="thSortDir" scope="col" aria-sort="none">
+                <button id="sortDir" class="sort-btn" type="button">
+                  <span>フォルダ</span><span id="indSortDir" class="sort-ind" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th id="thSortMtime" scope="col" aria-sort="descending">
+                <button id="sortMtime" class="sort-btn" type="button">
+                  <span>更新日時</span><span id="indSortMtime" class="sort-ind" aria-hidden="true">▼</span>
+                </button>
+              </th>
+              <th id="thSortSize" class="num" scope="col" aria-sort="none">
+                <button id="sortSize" class="sort-btn sort-btn-num" type="button">
+                  <span>サイズ</span><span id="indSortSize" class="sort-ind" aria-hidden="true"></span>
+                </button>
+              </th>
+            </tr>
+          </thead>
+          <tbody id="fileListBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="modal-pagination">
+      <span id="resultSummary" class="result-summary">0 件</span>
+      <div class="pager-controls">
+        <button id="prevPage" class="btn-secondary" type="button" disabled>前へ</button>
+        <span id="pageInfo" class="page-info">1 / 1</span>
+        <button id="nextPage" class="btn-secondary" type="button" disabled>次へ</button>
+      </div>
+    </div>
+
+    <div class="modal-footer">
+      <button id="cancelSelect" class="btn-secondary" type="button">キャンセル</button>
+      <button id="confirmSelect" type="button" disabled>選択</button>
+    </div>
+  </div>
+</div>
+
+<div id="workInfoModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="workInfoTitle" hidden>
+  <div class="modal-dialog modal-dialog-work">
+    <div class="modal-header">
+      <h2 id="workInfoTitle">作品情報・Session Header（任意）</h2>
+      <div class="modal-header-actions">
+        <button id="workInfoClose" class="btn-secondary" type="button" aria-label="閉じる">閉じる</button>
+      </div>
+    </div>
+
+    <div class="modal-scroll-body">
+      <p class="field-note spoiler-note">すべての項目は任意です。未入力のまま共同鑑賞を開始できます。ネタバレ防止のため、あらすじ・番組説明・出演者・未視聴の展開は入力しないでください。</p>
+
+      <section class="settings-section" aria-labelledby="workFieldsHeading">
+        <h3 id="workFieldsHeading">作品情報</h3>
+        <div class="form-grid">
+          <label class="form-field" for="workViewingId">
+            <span>視聴ID</span>
+            <input id="workViewingId" type="text" maxlength="120" autocomplete="off" placeholder="既定：選択ファイル名（拡張子なし）">
+            <small class="field-hint">Muse 側の記録識別用です。内部のセッション ID とは別です（/ と \ は不可）。</small>
+          </label>
+          <label class="form-field" for="workTitle">
+            <span>タイトル</span>
+            <input id="workTitle" type="text" maxlength="120" autocomplete="off" placeholder="未指定">
+          </label>
+          <label class="form-field" for="workEpisode">
+            <span>話数</span>
+            <input id="workEpisode" type="text" maxlength="40" autocomplete="off" placeholder="例：第1話">
+          </label>
+          <label class="form-field" for="workBroadcastDate">
+            <span>放送日</span>
+            <input id="workBroadcastDate" type="text" maxlength="10" autocomplete="off" placeholder="YYYY-MM-DD">
+          </label>
+          <label class="form-field" for="workGenre">
+            <span>ジャンル</span>
+            <select id="workGenre">
+              <option value="">未指定</option>
+              <option value="ドラマ">ドラマ</option>
+              <option value="アニメ">アニメ</option>
+              <option value="映画">映画</option>
+              <option value="バラエティ">バラエティ</option>
+              <option value="情報・ニュース">情報・ニュース</option>
+              <option value="ドキュメンタリー">ドキュメンタリー</option>
+              <option value="スポーツ">スポーツ</option>
+              <option value="その他">その他</option>
+            </select>
+          </label>
+          <label class="form-field" for="workKind">
+            <span>メディア種別</span>
+            <select id="workKind">
+              <option value="">未指定</option>
+              <option value="recording">録画</option>
+              <option value="disc">ディスク</option>
+              <option value="download">ダウンロード</option>
+              <option value="other">その他</option>
+            </select>
+          </label>
+        </div>
+      </section>
+
+      <section class="settings-section" aria-labelledby="traitsHeading">
+        <h3 id="traitsHeading">映像・音声の特徴</h3>
+        <div class="form-grid form-grid-3">
+          <label class="form-field" for="traitPip">
+            <span>ワイプ有無</span>
+            <select id="traitPip">
+              <option value="">不明</option>
+              <option value="true">あり</option>
+              <option value="false">なし</option>
+            </select>
+          </label>
+          <label class="form-field" for="traitCaptions">
+            <span>字幕放送有無</span>
+            <select id="traitCaptions">
+              <option value="">不明</option>
+              <option value="true">あり</option>
+              <option value="false">なし</option>
+            </select>
+          </label>
+          <label class="form-field" for="traitAudioDesc">
+            <span>解説放送有無</span>
+            <select id="traitAudioDesc">
+              <option value="">不明</option>
+              <option value="true">あり</option>
+              <option value="false">なし</option>
+            </select>
+          </label>
+        </div>
+      </section>
+
+      <section class="settings-section" aria-labelledby="autoMetaHeading">
+        <h3 id="autoMetaHeading">自動取得情報（手入力不要）</h3>
+        <div id="autoMetaGrid" class="auto-meta-grid"></div>
+      </section>
+
+      <section class="settings-section" aria-labelledby="previewHeading">
+        <div class="preview-head">
+          <h3 id="previewHeading">Session Header プレビュー（任意）</h3>
+          <button id="previewHeaderBtn" class="btn-secondary" type="button">プレビュー取得</button>
+        </div>
+        <p id="previewNote" class="field-note">Core が生成する開始ヘッダを確認できます（何も送信しません）。開始位置・途中開始・再生速度は実際の開始時の値に置き換わります。</p>
+        <p id="previewDiffNotice" class="preview-diff" hidden></p>
+        <pre id="headerPreview" class="header-preview" hidden></pre>
+      </section>
+
+      <p id="workInfoError" class="alert" role="alert"></p>
+      <p id="workInfoStatus" class="field-status" role="status"></p>
+    </div>
+
+    <div class="modal-footer modal-footer-split">
+      <button id="notifyContentChangeBtn" class="btn-secondary" type="button" hidden>番組変更として通知</button>
+      <div class="modal-footer-right">
+        <button id="resetWorkInfoBtn" class="btn-secondary" type="button">入力をクリア</button>
+        <button id="workInfoDoneBtn" type="button">閉じる</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="approvalModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="approvalModalTitle" hidden>
+  <div class="modal-dialog modal-dialog-narrow">
+    <div class="modal-header">
+      <h2 id="approvalModalTitle">送信先サイドチャットの承認</h2>
+      <button id="approvalModalClose" class="btn-secondary" type="button" aria-label="閉じる">閉じる</button>
+    </div>
+    <div class="modal-scroll-body">
+      <p class="field-note">以下の UUID 宛に共同鑑賞の映像・発話情報を送信します。</p>
+      <code id="approvalTargetUuid" class="uuid-display"></code>
+      <p class="approval-warning">SDK は指定したチャットの実在確認やサイドチャット判定を行えません。メインチャットへの誤送信・フォールバックは禁止されています。意図したサイドチャットであることを確認してから承認してください。</p>
+      <label class="checkbox-label">
+        <input id="approvalConfirmCheck" type="checkbox">
+        <span>上記の UUID が意図したサイドチャットであり、送信を承認します。</span>
+      </label>
+    </div>
+    <div class="modal-footer">
+      <button id="cancelApproveBtn" class="btn-secondary" type="button">キャンセル</button>
+      <button id="confirmApproveBtn" type="button" disabled>この送信先を承認する</button>
+    </div>
+  </div>
+</div>
+<script src="/js/player.js"></script>
+<script src="/js/theater.js"></script>
+</body></html>

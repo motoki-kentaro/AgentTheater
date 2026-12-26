@@ -1,0 +1,21 @@
+[package]
+name = "theater-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+theater-domain = { path = "../theater-domain" }
+theater-media = { path = "../theater-media" }
+theater-ipc = { path = "../theater-ipc" }
+thiserror = "2"
+axum = "=0.8.9"
+tokio = { version = "=1.55.0", features = ["macros", "rt-multi-thread", "signal", "net", "fs", "io-util", "sync", "time", "process"] }
+tokio-util = { version = "0.7", features = ["io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustix = { version = "1.1", features = ["fs", "process"] }
+sha2 = "0.11"
+time = { version = "0.3", features = ["formatting"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }

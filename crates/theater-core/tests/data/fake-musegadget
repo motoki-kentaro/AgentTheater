@@ -1,0 +1,39 @@
+#!/bin/sh
+# Stands in for the SDK command in tests and talks to nobody. Each test links to it from a
+# directory of its own, where the file `mode` says how to behave.
+d=$(dirname "$0")
+echo call >> "$d/calls"
+printf '%s\n' "$@" > "$d/args"
+cat > "$d/message"
+for last; do
+    [ "$previous" = --image ] && cp "$last" "$d/image"
+    previous=$last
+done
+# What the journal said before this program was started.
+[ -f "$d/muse.journal" ] && cp "$d/muse.journal" "$d/seen"
+ack=$(tail -n 1 "$d/message")
+echo "$ack" >> "$d/acks"
+case $(cat "$d/mode") in
+ack) echo "$ack" ;;
+comment) printf '%s\nきれいな場面。\n2行目\n' "$ack" ;;
+bare) ;;
+wrong) echo "はい、見ました" ;;
+batch) echo "ACK another-b1 ${ack##* }" ;;
+sequence) echo "${ack% *} 999" ;;
+twice) printf '%s\n感想\n%s\n' "$ack" "$ack" ;;
+late) printf '感想\n%s\n' "$ack" ;;
+fail) echo "$ack"; exit 1 ;;
+partial) echo "$ack"; exit 3 ;;
+long) echo "$ack"; head -c 100000 /dev/zero | tr '\0' x ;;
+binary) printf '%s\n\377\n' "$ack" ;;
+stuck)
+    # Has its answer, but takes a while to end.
+    echo $$ > "$d/pid"
+    echo "$ack"
+    sleep 3 ;;
+hang)
+    sleep 60 &
+    echo $! > "$d/child"
+    echo $$ > "$d/pid"
+    wait ;;
+esac

@@ -1,0 +1,17 @@
+[package]
+name = "theater-media"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustix = { version = "1.1", features = ["fs","process"] }
+serde_json = "1"
+getrandom = "0.4"
+tokio = { version = "=1.55.0", features = ["process", "time", "io-util","macros","net","rt","sync"] }
+unicode-casefold = "0.2"
+command-fds = "0.3.4"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+theater-domain = { path = "../theater-domain" }
+thiserror = "2"

@@ -1,0 +1,52 @@
+# Build output and links to native libraries
+/target/
+/dist/
+/native/
+*.so
+*.so.*
+*.a
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+
+# Written while running: locks, delivery journal, pictures under way
+state/
+*.log
+*.journal
+muse.next
+
+# Credentials and local settings
+.env*
+config.toml
+!/.cargo/config.toml
+*.local.toml
+*.pem
+*.key
+
+# Media, and what is made from it
+*.mp4
+*.m2ts
+*.wav
+*.pcm
+*.f32
+*.srt
+*.vtt
+*.ppm
+*.rgb
+*.jpg
+*.jpeg
+*.png
+!/web/assets/logo.png
+
+# Models
+/models/
+*.onnx
+*.weights
+*.safetensors
+tokens.txt
+
+# Editors and temporary files
+*.tmp
+*.swp
+.DS_Store

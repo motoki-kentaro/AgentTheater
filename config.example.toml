@@ -1,0 +1,42 @@
+# AgentTheater の設定例
+#
+# 1. この内容を config.toml という名前で、theater-core と同じフォルダーに置きます。
+#    別の場所に置くときは、theater-core --config ファイル名 で起動します。
+# 2. ★の項目を自分の環境に合わせます。まず media_dir だけで起動し、再生を確かめてください。
+#
+# 相対パスは、このファイルがあるフォルダーを基準にします。
+# 書き間違えた項目があると起動しません。説明は docs/configuration.md にあります。
+
+# ★ 動画フォルダー（必須）。シンボリックリンクを含む経路は使えません。
+media_dir = "/path/to/videos"
+
+# 配送の記録などを保存する、AgentTheater 専用のフォルダー。
+# 更新や移動のときも、消さずに引き継いでください。
+# state_dir = "state"
+
+[server]
+# port = 18763
+
+# LAN 接続を希望する場合のみ、このサーバー自身のプライベート IPv4 を指定します。
+# 書かなければ、この機械からしか開けません。利用者認証はありません。
+# lan_address = ""
+
+# ★ 共同鑑賞を使うときは、次の3行の先頭の # を外して場所を指定します。
+# [joint]
+# asr_model_dir = "models/parakeet"            # 音声認識モデルのフォルダー
+# vad_model = "models/silero_vad_v6.onnx"      # VAD モデルのファイル
+# asr_threads = 4
+
+[gpu]
+# GPU が複数あるときに、動画のデコードに使う装置を指定します。
+# device = "/dev/dri/renderD128"
+
+[muse]
+# false の間は Mock だけが使え、Muse へは送信しません。
+# true にしても、画面で送信先を承認するまで送信しません。[joint] が必要です。
+enabled = false
+# program = "/usr/local/bin/musegadget"
+
+[governor]
+# musegadget と Docker コンテナのほかに、停止を見張りたい systemd サービスの名前。
+watch_services = []
