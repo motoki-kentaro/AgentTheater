@@ -56,7 +56,16 @@
   const DELIVERY_LABELS = {
     idle: '待機中',
     awaiting_ack: '応答待ち',
+    awaiting_comment: 'コメント送信中',
     blocked: '配送不明（停止）',
+  };
+
+  const SAID_LABELS = {
+    queued: '送信待ち',
+    sending: '送信中',
+    accepted: '送信済み',
+    not_sent: '未送信',
+    unknown: '届いたか不明（自動では再送しません）',
   };
 
   // Small request-generation gate to discard stale async responses across
@@ -78,6 +87,7 @@
   const contentChangeGate = createRequestGate();
   const jointPollGate = createRequestGate();
   const commentPollGate = createRequestGate();
+  const commentSendGate = createRequestGate();
   const diagPollGate = createRequestGate();
   const commandGate = createRequestGate();
   const releaseGate = createRequestGate();
@@ -88,6 +98,8 @@
   let capsError = '';
   let capsFetchBusy = false;
   let commentLimit = DEFAULT_COMMENT_LIMIT;
+  let userCommentCharLimit = 0;
+  let userCommentQueueLimit = 10;
 
   let selection = null;
   let currentMediaId = null;
@@ -105,12 +117,22 @@
   // Rust Core incremental comment state
   let commentSessionId = null;
   let commentCursor = 0;
+  let commentRevision = 0;
   let commentItems = [];
   let commentIds = new Set();
+  let commentCardsById = new Map();
+  let commentRequestIds = new Set();
   let commentMissedTotal = 0;
   let commentFetchBusy = false;
+  let commentPollQueued = false;
   let followComments = true;
   let unseenCount = 0;
+
+  // User comment composer state
+  let commentSending = false;
+  let commentComposing = false;
+  let commentSubmitError = '';
+  let pendingCommentReq = null;
 
   // Rust Core joint & target state
   let jointSessionId = null;
@@ -184,6 +206,52 @@
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
 
   const isAckOnlyLine = text => /^ACK\s+\S+\s+\d+$/.test(String(text ?? '').trim());
+
+  function toWellFormedText(str) {
+    const raw = String(str ?? '');
+    if (typeof raw.toWellFormed === 'function') return raw.toWellFormed();
+    let out = '';
+    for (let i = 0; i < raw.length; i++) {
+      const code = raw.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        if (i + 1 < raw.length) {
+          const next = raw.charCodeAt(i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            out += raw[i] + raw[i + 1];
+            i++;
+            continue;
+          }
+        }
+        out += '\uFFFD';
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        out += '\uFFFD';
+      } else {
+        out += raw[i];
+      }
+    }
+    return out;
+  }
+
+  function normalizeCommentText(raw) {
+    return toWellFormedText(raw)
+      .replace(/\r\n?/g, '\n')
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '')
+      .trim();
+  }
+
+  function countCommentChars(raw) {
+    return [...toWellFormedText(raw).replace(/\r\n?/g, '\n')].length;
+  }
+
+  function generateRequestId() {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    return hex;
+  }
 
   const formatBytes = bytes => {
     const n = Number(bytes) || 0;
@@ -265,6 +333,10 @@
     return coreMode === 'rust' && !!caps?.joint_available;
   }
 
+  function isCommentFeatureSupported() {
+    return !isMonitor && coreMode === 'rust' && !!caps?.joint_available && userCommentCharLimit > 0;
+  }
+
   function isMuseAllowedByServer() {
     if (coreMode === 'rust') return !!caps?.adapters?.muse;
     if (coreMode === 'legacy') return true;
@@ -287,6 +359,7 @@
     } else if (sdkNote && (rust || coreMode === 'legacy')) {
       sdkNote.textContent = '空欄ならモックモード。有効形式の UUID を入力したら「送信先を承認」で明示的に承認してください（入力だけでは送信・実在確認を行いません）。SDK では入力 ID がサイドチャットか・実在するかを事前判定できないため、必ず対象のサイドチャット UUID を確認してください（メインチャット ID 不可）。';
     }
+    updateCommentComposerUI();
   }
 
   async function detectCapabilities() {
@@ -301,6 +374,7 @@
         coreMode = 'legacy';
         caps = null;
         capsError = '';
+        userCommentCharLimit = 0;
         clearApproval();
         invalidateTargetChecks();
       } else if (r.ok) {
@@ -310,6 +384,7 @@
           coreMode = 'unknown';
           caps = null;
           capsError = '機能一覧の応答形式が不正です';
+          userCommentCharLimit = 0;
           clearApproval();
           invalidateTargetChecks();
         } else {
@@ -320,6 +395,12 @@
           if (Number(body?.limits?.comments) > 0) {
             commentLimit = Number(body.limits.comments);
           }
+          const ucChars = Number(body?.limits?.user_comment_chars);
+          userCommentCharLimit = Number.isInteger(ucChars) && ucChars > 0 ? ucChars : 0;
+          const ucQueue = Number(body?.limits?.user_comment_queue);
+          if (Number.isInteger(ucQueue) && ucQueue > 0) {
+            userCommentQueueLimit = ucQueue;
+          }
           if (wasUnresolved) clearApproval();
           if (!isMuseAllowedByServer()) invalidateTargetChecks();
           recoveredRust = wasUnresolved;
@@ -328,6 +409,7 @@
         coreMode = 'unknown';
         caps = null;
         capsError = '機能一覧の取得に失敗しました（HTTP ' + r.status + '）';
+        userCommentCharLimit = 0;
         clearApproval();
         invalidateTargetChecks();
       }
@@ -336,6 +418,7 @@
       coreMode = 'unknown';
       caps = null;
       capsError = 'サーバー機能を確認できません: ' + String(err);
+      userCommentCharLimit = 0;
       clearApproval();
       invalidateTargetChecks();
     } finally {
@@ -485,11 +568,15 @@
   function resetCommentState(newSessionId) {
     commentSessionId = newSessionId || null;
     commentCursor = 0;
+    commentRevision = 0;
     commentItems = [];
     commentPollGate.invalidate();
     commentIds = new Set();
+    commentCardsById = new Map();
+    commentRequestIds = new Set();
     commentMissedTotal = 0;
     commentFetchBusy = false;
+    commentPollQueued = false;
     renderedRoomKey = null;
     renderedCount = 0;
     followComments = true;
@@ -514,9 +601,13 @@
     invalidatePreview();
     contentChangeGate.invalidate();
     jointPollGate.invalidate();
+    commentSendGate.invalidate();
     diagPollGate.invalidate();
     commandGate.invalidate();
     releaseGate.invalidate();
+    commentSending = false;
+    commentSubmitError = '';
+    pendingCommentReq = null;
     jointSessionId = newSid;
     jointState = null;
     jointFetchError = '';
@@ -611,15 +702,87 @@
   function setEmptyComments(commentsEl) {
     const empty = document.createElement('p');
     empty.className = 'comment-empty';
-    empty.textContent = 'まだコメントはありません。動画を再生して共同鑑賞を開始すると、感想が表示されます。';
+    empty.textContent = 'まだコメントはありません。動画を再生して共同鑑賞を開始すると、感想や発言が表示されます。';
     commentsEl.replaceChildren(empty);
   }
 
-  function createCommentCard(item, index) {
+  function updateCommentCardState(rec) {
+    if (!rec || rec.author !== 'user' || !rec.entry) return;
+    const state = rec.entry.state || 'queued';
+    rec.card.dataset.said = state;
+    if (rec.metaEl) {
+      rec.metaEl.textContent = rec.entry.delivery != null ? '#' + rec.entry.delivery : '';
+    }
+    if (rec.stateEl) {
+      rec.stateEl.dataset.said = state;
+      rec.stateEl.textContent = SAID_LABELS[state] || state;
+    }
+    if (!rec.footEl) return;
+    if (state === 'not_sent') {
+      if (!rec.restoreBtn) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'comment-restore';
+        btn.textContent = '入力欄に戻す';
+        btn.addEventListener('click', () => restoreNotSentComment(rec.entry));
+        rec.footEl.append(btn);
+        rec.restoreBtn = btn;
+      }
+      const inputEl = $('commentInput');
+      const hasDraft = !!(inputEl && inputEl.value !== '');
+      rec.restoreBtn.disabled = hasDraft || commentSending;
+      rec.restoreBtn.title = hasDraft ? '入力欄が空のときだけ戻せます' : 'この発言を入力欄に戻します';
+    } else if (rec.restoreBtn) {
+      if (typeof rec.restoreBtn.remove === 'function') {
+        rec.restoreBtn.remove();
+      } else if (typeof rec.footEl.removeChild === 'function') {
+        rec.footEl.removeChild(rec.restoreBtn);
+      } else if (Array.isArray(rec.footEl.children)) {
+        const idx = rec.footEl.children.indexOf(rec.restoreBtn);
+        if (idx >= 0) rec.footEl.children.splice(idx, 1);
+      }
+      rec.restoreBtn = null;
+    }
+  }
+
+  function syncRestoreButtons() {
+    for (const rec of commentCardsById.values()) {
+      if (rec.author === 'user' && rec.entry?.state === 'not_sent') {
+        updateCommentCardState(rec);
+      }
+    }
+  }
+
+  function restoreNotSentComment(entry) {
+    if (!entry || entry.state !== 'not_sent' || commentSending) return;
+    if (!s || s.session_id !== commentSessionId) return;
+    const inputEl = $('commentInput');
+    if (!inputEl || inputEl.value !== '') return;
+    inputEl.value = entry.text;
+    pendingCommentReq = null;
+    commentSubmitError = '';
+    if (typeof inputEl.focus === 'function') inputEl.focus();
+    if (typeof inputEl.setSelectionRange === 'function') {
+      const end = inputEl.value.length;
+      inputEl.setSelectionRange(end, end);
+    }
+    updateCommentComposerUI();
+  }
+
+  function buildCommentCardRecord(item, index) {
     const card = document.createElement('article');
-    card.className = 'comment-card';
+    const isObj = !!item && typeof item === 'object';
+    const author = (isObj && item.author === 'user') ? 'user' : 'muse';
+    card.className = 'comment-card ' + (author === 'user' ? 'comment-card--user' : 'comment-card--muse');
+    card.dataset.author = author;
+
     const head = document.createElement('div');
     head.className = 'comment-card-head';
+    const headLeft = document.createElement('div');
+    headLeft.className = 'comment-head-left';
+    const authorEl = document.createElement('span');
+    authorEl.className = 'comment-author';
+    authorEl.textContent = author === 'user' ? 'あなた' : 'Muse';
     const timeEl = document.createElement('span');
     timeEl.className = 'comment-time';
     const batchEl = document.createElement('span');
@@ -627,13 +790,17 @@
     const bodyEl = document.createElement('div');
     bodyEl.className = 'comment-body';
 
-    if (item && typeof item === 'object') {
+    if (isObj) {
       if (Number.isFinite(Number(item.comment_id)) && item.comment_id != null) {
         card.dataset.commentId = String(item.comment_id);
       }
       timeEl.textContent = formatMediaRange(item.media_start_ms, item.media_end_ms);
-      const labelNum = item.delivery != null ? item.delivery : (item.batch != null ? item.batch : index + 1);
-      batchEl.textContent = '#' + labelNum + (item.truncated ? '（一部省略）' : '');
+      if (author === 'user') {
+        batchEl.textContent = item.delivery != null ? '#' + item.delivery : '';
+      } else {
+        const labelNum = item.delivery != null ? item.delivery : (item.batch != null ? item.batch : index + 1);
+        batchEl.textContent = '#' + labelNum + (item.truncated ? '（一部省略）' : '');
+      }
       bodyEl.textContent = sanitizeText(item.text);
     } else {
       timeEl.textContent = '—';
@@ -641,9 +808,37 @@
       bodyEl.textContent = sanitizeText(item);
     }
 
-    head.append(timeEl, batchEl);
+    headLeft.append(authorEl, timeEl);
+    head.append(headLeft, batchEl);
     card.append(head, bodyEl);
-    return card;
+
+    const rec = {
+      card,
+      entry: isObj ? item : null,
+      metaEl: batchEl,
+      stateEl: null,
+      footEl: null,
+      restoreBtn: null,
+      author,
+    };
+
+    if (author === 'user') {
+      const footEl = document.createElement('div');
+      footEl.className = 'comment-card-foot';
+      const stateEl = document.createElement('span');
+      stateEl.className = 'comment-state';
+      footEl.append(stateEl);
+      card.append(footEl);
+      rec.footEl = footEl;
+      rec.stateEl = stateEl;
+      updateCommentCardState(rec);
+    }
+
+    return rec;
+  }
+
+  function createCommentCard(item, index) {
+    return buildCommentCardRecord(item, index).card;
   }
 
   function updateJumpButton() {
@@ -713,34 +908,69 @@
         missedEl.textContent = '古いコメント ' + commentMissedTotal + ' 件は保持上限を超えたため表示できません。';
         missedEl.hidden = false;
       }
-      if (body.oldest_id != null && commentCursor < Number(body.oldest_id) - 1) {
-        commentCursor = Number(body.oldest_id) - 1;
+    }
+
+    // Update existing user comments in place before advancing cursors.
+    const updates = Array.isArray(body.updates) ? body.updates : [];
+    for (const upd of updates) {
+      if (!upd || typeof upd !== 'object') continue;
+      const uid = Number(upd.comment_id);
+      const rec = Number.isFinite(uid) ? commentCardsById.get(uid) : null;
+      if (!rec || rec.author !== 'user') continue;
+      if (typeof upd.state === 'string') rec.entry.state = upd.state;
+      if (upd.batch_id !== undefined) rec.entry.batch_id = upd.batch_id;
+      if (upd.delivery !== undefined) rec.entry.delivery = upd.delivery;
+      if (Number.isFinite(Number(upd.revision))) {
+        rec.entry.revision = Number(upd.revision);
       }
+      updateCommentCardState(rec);
+    }
+
+    let nextCursor = commentCursor;
+    if (missed > 0 && body.oldest_id != null && nextCursor < Number(body.oldest_id) - 1) {
+      nextCursor = Number(body.oldest_id) - 1;
     }
 
     const incoming = Array.isArray(body.comments) ? body.comments : [];
-    if (!incoming.length) {
-      if (countEl) countEl.textContent = commentItems.length + '件';
-      return;
-    }
-
     const wasNearBottom = followComments || isNearBottom(commentsEl);
     const toAppend = [];
+    const batchRequestIds = new Set();
 
     for (const c of incoming) {
       if (!c || typeof c !== 'object') continue;
       const cid = Number(c.comment_id);
-      if (Number.isFinite(cid) && cid > commentCursor) {
-        commentCursor = cid;
+      if (Number.isFinite(cid) && cid > nextCursor) {
+        nextCursor = cid;
       }
-      if (Number.isFinite(cid) && commentIds.has(cid)) continue;
+      const author = c.author === 'user' ? 'user' : 'muse';
+      const reqId = (author === 'user' && typeof c.request_id === 'string' && c.request_id)
+        ? c.request_id
+        : null;
+      if (reqId) batchRequestIds.add(reqId);
+      if (Number.isFinite(cid) && commentIds.has(cid)) {
+        const existingRec = commentCardsById.get(cid);
+        if (existingRec && existingRec.author === 'user') {
+          if (typeof c.state === 'string') existingRec.entry.state = c.state;
+          if (c.batch_id !== undefined) existingRec.entry.batch_id = c.batch_id;
+          if (c.delivery !== undefined) existingRec.entry.delivery = c.delivery;
+          if (Number.isFinite(Number(c.revision))) existingRec.entry.revision = Number(c.revision);
+          updateCommentCardState(existingRec);
+        }
+        continue;
+      }
       const clean = sanitizeText(c.text);
-      if (!clean.trim() || isAckOnlyLine(clean)) continue;
+      // Only hide ACK-only lines from Muse; viewer text must always stay visible.
+      if (!clean.trim() || (author !== 'user' && isAckOnlyLine(clean))) continue;
       if (Number.isFinite(cid)) commentIds.add(cid);
+      if (reqId) commentRequestIds.add(reqId);
       const entry = {
         comment_id: cid,
-        batch_id: c.batch_id,
-        delivery: c.delivery,
+        author,
+        state: author === 'user' ? (c.state || 'queued') : null,
+        request_id: reqId,
+        revision: Number.isFinite(Number(c.revision)) ? Number(c.revision) : 0,
+        batch_id: c.batch_id ?? null,
+        delivery: c.delivery ?? null,
         media_start_ms: c.media_start_ms,
         media_end_ms: c.media_end_ms,
         received_at: c.received_at,
@@ -751,85 +981,116 @@
       toAppend.push(entry);
     }
 
-    if (!toAppend.length) return;
-
-    const evictCount = Math.max(0, commentItems.length - commentLimit);
-    let anchorEl = null;
-    let anchorTopBefore = 0;
-    let anchorEvicted = false;
-    if (!wasNearBottom && evictCount > 0 && typeof commentsEl.getBoundingClientRect === 'function') {
-      const containerRect = commentsEl.getBoundingClientRect();
-      const existingCards = [];
-      for (let i = 0; i < commentsEl.children.length; i++) {
-        const ch = commentsEl.children[i];
-        if (!ch.classList?.contains('comment-empty')) existingCards.push(ch);
-      }
-      for (let i = 0; i < existingCards.length; i++) {
-        const ch = existingCards[i];
-        if (typeof ch.getBoundingClientRect !== 'function') break;
-        const rect = ch.getBoundingClientRect();
-        if (rect.bottom > containerRect.top + 1) {
-          if (i >= evictCount) {
-            anchorEl = ch;
-            anchorTopBefore = rect.top - containerRect.top;
-          } else {
-            anchorEvicted = true;
+    if (toAppend.length) {
+      const evictCount = Math.max(0, commentItems.length - commentLimit);
+      let anchorEl = null;
+      let anchorTopBefore = 0;
+      let anchorEvicted = false;
+      if (!wasNearBottom && evictCount > 0 && typeof commentsEl.getBoundingClientRect === 'function') {
+        const containerRect = commentsEl.getBoundingClientRect();
+        const existingCards = [];
+        for (let i = 0; i < commentsEl.children.length; i++) {
+          const ch = commentsEl.children[i];
+          if (!ch.classList?.contains('comment-empty')) existingCards.push(ch);
+        }
+        for (let i = 0; i < existingCards.length; i++) {
+          const ch = existingCards[i];
+          if (typeof ch.getBoundingClientRect !== 'function') break;
+          const rect = ch.getBoundingClientRect();
+          if (rect.bottom > containerRect.top + 1) {
+            if (i >= evictCount) {
+              anchorEl = ch;
+              anchorTopBefore = rect.top - containerRect.top;
+            } else {
+              anchorEvicted = true;
+            }
+            break;
           }
-          break;
         }
       }
-    }
 
-    if (commentItems.length === toAppend.length && commentsEl.children.length === 1 &&
-        commentsEl.children[0].classList?.contains('comment-empty')) {
-      commentsEl.replaceChildren();
-    } else if (commentsEl.children.length === 1 &&
-        commentsEl.children[0].classList?.contains('comment-empty')) {
-      commentsEl.replaceChildren();
-    }
-
-    for (let i = 0; i < toAppend.length; i++) {
-      commentsEl.append(createCommentCard(toAppend[i], commentItems.length - toAppend.length + i));
-    }
-
-    // Bounded history and DOM cap matching Core's 500-comment limit
-    while (commentItems.length > commentLimit) {
-      const removed = commentItems.shift();
-      if (removed && Number.isFinite(removed.comment_id)) {
-        commentIds.delete(removed.comment_id);
+      if (commentsEl.children.length === 1 &&
+          commentsEl.children[0].classList?.contains('comment-empty')) {
+        commentsEl.replaceChildren();
       }
-      const first = commentsEl.firstElementChild || commentsEl.children[0];
-      if (first) {
-        if (typeof first.remove === 'function') first.remove();
-        else commentsEl.children.shift();
+
+      for (let i = 0; i < toAppend.length; i++) {
+        const entry = toAppend[i];
+        const rec = buildCommentCardRecord(entry, commentItems.length - toAppend.length + i);
+        if (Number.isFinite(entry.comment_id)) {
+          commentCardsById.set(entry.comment_id, rec);
+        }
+        commentsEl.append(rec.card);
       }
+
+      // Bounded history and DOM cap matching Core's 500-comment limit
+      while (commentItems.length > commentLimit) {
+        const removed = commentItems.shift();
+        if (removed && Number.isFinite(removed.comment_id)) {
+          commentIds.delete(removed.comment_id);
+          commentCardsById.delete(removed.comment_id);
+        }
+        if (removed && removed.request_id) {
+          commentRequestIds.delete(removed.request_id);
+        }
+        const first = commentsEl.firstElementChild || commentsEl.children[0];
+        if (first) {
+          if (typeof first.remove === 'function') first.remove();
+          else commentsEl.children.shift();
+        }
+      }
+
+      if (wasNearBottom) {
+        commentsEl.scrollTop = commentsEl.scrollHeight;
+        followComments = true;
+        unseenCount = 0;
+      } else {
+        unseenCount += toAppend.length;
+        if (anchorEl && anchorEl.isConnected && typeof anchorEl.getBoundingClientRect === 'function' &&
+            typeof commentsEl.getBoundingClientRect === 'function') {
+          const delta = (anchorEl.getBoundingClientRect().top - commentsEl.getBoundingClientRect().top) - anchorTopBefore;
+          if (Math.abs(delta) > 0.5) {
+            commentsEl.scrollTop = Math.max(0, commentsEl.scrollTop + delta);
+          }
+        } else if (anchorEvicted) {
+          commentsEl.scrollTop = 0;
+        }
+        followComments = false;
+      }
+      updateJumpButton();
     }
 
     if (countEl) countEl.textContent = commentItems.length + '件';
 
-    if (wasNearBottom) {
-      commentsEl.scrollTop = commentsEl.scrollHeight;
-      followComments = true;
-      unseenCount = 0;
-    } else {
-      unseenCount += toAppend.length;
-      if (anchorEl && anchorEl.isConnected && typeof anchorEl.getBoundingClientRect === 'function' &&
-          typeof commentsEl.getBoundingClientRect === 'function') {
-        const delta = (anchorEl.getBoundingClientRect().top - commentsEl.getBoundingClientRect().top) - anchorTopBefore;
-        if (Math.abs(delta) > 0.5) {
-          commentsEl.scrollTop = Math.max(0, commentsEl.scrollTop + delta);
-        }
-      } else if (anchorEvicted) {
-        commentsEl.scrollTop = 0;
+    // Reconcile unconfirmed POST if its request_id already arrived in history.
+    if (pendingCommentReq && pendingCommentReq.sessionId === commentSessionId &&
+        (commentRequestIds.has(pendingCommentReq.requestId) ||
+         batchRequestIds.has(pendingCommentReq.requestId))) {
+      const inputEl = $('commentInput');
+      if (inputEl && normalizeCommentText(inputEl.value) === pendingCommentReq.normalizedText) {
+        inputEl.value = '';
       }
-      followComments = false;
+      pendingCommentReq = null;
+      commentSubmitError = '';
+      updateCommentComposerUI();
     }
-    updateJumpButton();
+
+    // Advance cursors only after DOM reflection and reconciliation are done.
+    commentCursor = nextCursor;
+    const nextRev = Number(body.revision);
+    if (Number.isFinite(nextRev) && nextRev > commentRevision) {
+      commentRevision = nextRev;
+    }
   }
 
   function isRustRunning(js) {
     if (!js) return false;
     return js.state === 'active' || js.state === 'interrupted';
+  }
+
+  function canStopRustJoint(js) {
+    if (!js) return false;
+    return js.state === 'active' || js.state === 'interrupted' || js.state === 'completed';
   }
 
   function mapRustPhase(js) {
@@ -856,6 +1117,9 @@
     if (js.state === 'active') {
       if (js.header_state === 'not_sent' || js.header_state === 'sending') {
         return { label: '共同鑑賞準備中', state: 'warn' };
+      }
+      if (deliv === 'awaiting_comment') {
+        return { label: 'コメント送信中', state: js.adapter === 'muse' ? 'live' : 'ok' };
       }
       if (deliv === 'awaiting_ack' && js.adapter === 'muse') {
         return { label: 'Museの応答待ち', state: 'live' };
@@ -939,7 +1203,7 @@
           (d.waiting_ms != null ? '（待ち ' + (d.waiting_ms / 1000).toFixed(1) + 's）' : ''),
         '未配送件数 / 最古遅れ': (d.pending ?? '未取得') + ' / ' +
           (d.oldest_ms != null ? (d.oldest_ms / 1000).toFixed(1) + ' 秒' : '未取得'),
-        '配送 開始 / ACK': (d.started ?? 0) + ' / ' + (d.acknowledged ?? 0),
+        '配送 開始 / ACK / コメント受理': (d.started ?? 0) + ' / ' + (d.acknowledged ?? 0) + ' / ' + (d.accepted ?? 0),
         '配送不明理由': d.state === 'blocked'
           ? (last?.fault || js.stopped?.message || '配送結果不明')
           : (last?.fault || 'なし'),
@@ -947,7 +1211,7 @@
         '破棄内訳': droppedSummary,
         '送信先': js.target || (js.adapter === 'mock' ? 'Mock（外部送信なし）' : '未指定'),
         'Session Header 状態': js.header_state || '未取得',
-        'コメント保持': (js.comments?.count ?? 0) + '件（最新ID: ' + (js.comments?.latest_id ?? '—') + '）',
+        'コメント保持': (js.comments?.count ?? 0) + '件（送信待ち: ' + (js.comments?.queued ?? 0) + ' / 最新ID: ' + (js.comments?.latest_id ?? '—') + '）',
       };
       for (const [label, value] of Object.entries(values)) {
         const card = document.createElement('div');
@@ -1370,6 +1634,7 @@
         }
       }
       if (errorEl) errorEl.textContent = capsError || check.inputError || commandError || targetCheckError || '';
+      updateCommentComposerUI();
       return;
     }
 
@@ -1433,7 +1698,8 @@
       beginEl.disabled = !canStart;
       beginEl.textContent = '共同鑑賞開始';
     }
-    if (stopEl) stopEl.disabled = changing || !running;
+    const canStop = rust ? canStopRustJoint(jointState) : running;
+    if (stopEl) stopEl.disabled = changing || !canStop;
 
     if (phaseEl) {
       if (rust) {
@@ -1509,6 +1775,256 @@
       renderComments(roomKey, r?.comments || []);
     }
     renderDebugDetails(view, r);
+    updateCommentComposerUI();
+  }
+
+  function evaluateCommentComposer() {
+    const visible = isCommentFeatureSupported();
+    const inputEl = $('commentInput');
+    const raw = inputEl ? toWellFormedText(inputEl.value) : '';
+    const charCount = countCommentChars(raw);
+    const normalized = normalizeCommentText(raw);
+    const isEmpty = normalized === '';
+    const isOverLimit = visible && charCount > userCommentCharLimit;
+    const queued = Number(jointState?.comments?.queued) || 0;
+    const hasMatchingPending = !!(
+      pendingCommentReq &&
+      s &&
+      pendingCommentReq.sessionId === s.session_id &&
+      pendingCommentReq.normalizedText === normalized
+    );
+
+    let note = '';
+    let blockedReason = '';
+
+    if (visible) {
+      const blocked = sessionRetired ||
+        jointState?.delivery?.state === 'blocked' ||
+        jointState?.stopped?.code === 'delivery_unknown';
+      const jState = jointState?.state;
+      const rawSide = $('side')?.value.trim() || '';
+      const museTargetInvalid = jointState?.adapter === 'muse' &&
+        (!jointState.target || !UUID.test(jointState.target));
+
+      if (!s) {
+        blockedReason = '動画を選択して共同鑑賞を開始するとコメントを送信できます。';
+      } else if (changing) {
+        blockedReason = '共同鑑賞の状態を切り替え中のためコメントを送信できません。';
+      } else if (blocked) {
+        blockedReason = '配送結果が不明で停止中のためコメントを送信できません。';
+      } else if (jointState?.governor?.level === 'safestop') {
+        blockedReason = '安全停止（SafeStop）中のためコメントを送信できません。';
+      } else if (jointFetchError) {
+        blockedReason = 'サーバー状態を確認できないためコメントを送信できません。';
+      } else if (!jState || jState === 'off') {
+        blockedReason = (rawSide && UUID.test(rawSide) && !isTargetApprovedForSession(s.session_id, rawSide))
+          ? '送信先を承認して共同鑑賞を開始するとコメントを送信できます。'
+          : '共同鑑賞を開始するとコメントを送信できます。';
+      } else if (jState === 'stopped') {
+        blockedReason = '共同鑑賞が停止中のためコメントを送信できません。';
+      } else if (!['active', 'interrupted', 'completed'].includes(jState)) {
+        blockedReason = '現在の状態ではコメントを送信できません。';
+      } else if (museTargetInvalid) {
+        blockedReason = '送信先が未承認のためコメントを送信できません。';
+      } else if (queued >= userCommentQueueLimit) {
+        blockedReason = '送信待ちが上限（' + userCommentQueueLimit + '件）に達しています。しばらくお待ちください。';
+      } else if (jState === 'interrupted') {
+        note = 'シーク中です。送信待ちのコメントはシーク完了後に送られます。';
+      } else if (jState === 'completed') {
+        note = '視聴完了後もコメントを送信できます（停止すると送れません）。';
+      }
+    }
+
+    const canSend = visible && !commentSending && !isEmpty && !isOverLimit && !blockedReason;
+
+    return {
+      visible,
+      canSend,
+      note: blockedReason || note,
+      error: commentSubmitError || (isOverLimit ? '文字数上限（' + userCommentCharLimit + '文字）を超えています。' : ''),
+      charCount,
+      isOverLimit,
+      isEmpty,
+      normalized,
+      hasMatchingPending,
+    };
+  }
+
+  function updateCommentComposerUI() {
+    const composer = $('commentComposer');
+    if (!composer) return;
+    const info = evaluateCommentComposer();
+    composer.hidden = !info.visible;
+    if (!info.visible) return;
+
+    const countEl = $('commentCharCount');
+    if (countEl) {
+      const nextText = info.charCount + ' / ' + userCommentCharLimit;
+      if (countEl.textContent !== nextText) countEl.textContent = nextText;
+      const nextOver = info.isOverLimit ? 'true' : 'false';
+      if (countEl.dataset.over !== nextOver) countEl.dataset.over = nextOver;
+    }
+
+    const inputEl = $('commentInput');
+    if (inputEl) {
+      // Never touch inputEl.value, focus, selection, or disabled during polls.
+      const nextInvalid = info.isOverLimit ? 'true' : 'false';
+      if (inputEl.getAttribute('aria-invalid') !== nextInvalid) {
+        inputEl.setAttribute('aria-invalid', nextInvalid);
+      }
+    }
+
+    const noteEl = $('commentStatusNote');
+    if (noteEl) {
+      const nextHidden = !info.note;
+      if (noteEl.hidden !== nextHidden) noteEl.hidden = nextHidden;
+      if (noteEl.textContent !== info.note) noteEl.textContent = info.note;
+    }
+
+    const errEl = $('commentError');
+    if (errEl) {
+      const nextHidden = !info.error;
+      if (errEl.hidden !== nextHidden) errEl.hidden = nextHidden;
+      if (errEl.textContent !== info.error) errEl.textContent = info.error;
+    }
+
+    const sendBtn = $('commentSend');
+    if (sendBtn) {
+      const nextDisabled = !info.canSend;
+      if (sendBtn.disabled !== nextDisabled) sendBtn.disabled = nextDisabled;
+      const nextLabel = commentSending ? '送信中…' : (info.hasMatchingPending ? '再確認して送信' : '送信');
+      if (sendBtn.textContent !== nextLabel) sendBtn.textContent = nextLabel;
+    }
+
+    syncRestoreButtons();
+  }
+
+  async function submitUserComment() {
+    if (!isCommentFeatureSupported() || commentSending || commentComposing || changing || jointFetchError) return;
+    const inputEl = $('commentInput');
+    if (!inputEl || !s) return;
+    const info = evaluateCommentComposer();
+    if (!info.canSend) {
+      updateCommentComposerUI();
+      return;
+    }
+
+    const sid = s.session_id;
+    const raw = toWellFormedText(inputEl.value);
+    const target = jointState?.adapter === 'muse' ? (jointState.target || null) : null;
+    if (jointState?.adapter === 'muse' && (!target || !UUID.test(target))) {
+      updateCommentComposerUI();
+      return;
+    }
+    const reusePending = pendingCommentReq &&
+      pendingCommentReq.sessionId === sid &&
+      pendingCommentReq.target === target &&
+      pendingCommentReq.normalizedText === info.normalized;
+    const activeReq = reusePending
+      ? pendingCommentReq
+      : {
+          sessionId: sid,
+          target,
+          requestId: generateRequestId(),
+          rawText: raw,
+          normalizedText: info.normalized,
+        };
+
+    const reqToken = commentSendGate.next();
+    const sGen = sessionGen.current();
+    commentSending = true;
+    commentSubmitError = '';
+    updateCommentComposerUI();
+
+    try {
+      await api('/api/joint/comment', {
+        session_id: activeReq.sessionId,
+        target: activeReq.target,
+        request_id: activeReq.requestId,
+        text: activeReq.rawText,
+      }, 8000);
+      if (!commentSendGate.isCurrent(reqToken) || !sessionGen.isCurrent(sGen)) return;
+      if (!s || s.session_id !== sid) return;
+      pendingCommentReq = null;
+      commentSubmitError = '';
+      if (toWellFormedText(inputEl.value) === activeReq.rawText) {
+        inputEl.value = '';
+      }
+      // Do not advance commentCursor or commentRevision from the POST response.
+      pollComments(sid);
+      if (typeof inputEl.focus === 'function' && document.activeElement === $('commentSend')) {
+        inputEl.focus();
+      }
+    } catch (err) {
+      if (!commentSendGate.isCurrent(reqToken) || !sessionGen.isCurrent(sGen)) return;
+      if (!s || s.session_id !== sid) return;
+      if (err && err.status != null) {
+        pendingCommentReq = null;
+        commentSubmitError = formatApiError(err, 'コメントを送信できませんでした');
+        if (['target_mismatch', 'not_running', 'delivery_unknown', 'comment_queue_full'].includes(err.code)) {
+          pollJointNow();
+        }
+      } else {
+        pendingCommentReq = activeReq;
+        commentSubmitError = '受付を確認できません。もう一度送信すると同じ要求IDで確認します。';
+      }
+    } finally {
+      if (commentSendGate.isCurrent(reqToken)) {
+        commentSending = false;
+        updateCommentComposerUI();
+      }
+    }
+  }
+
+  function setupCommentComposer() {
+    const inputEl = $('commentInput');
+    const sendBtn = $('commentSend');
+    if (!inputEl || !sendBtn) return;
+
+    inputEl.addEventListener('compositionstart', () => {
+      commentComposing = true;
+    });
+    inputEl.addEventListener('compositionend', () => {
+      commentComposing = false;
+      updateCommentComposerUI();
+    });
+    inputEl.addEventListener('blur', () => {
+      commentComposing = false;
+    });
+    inputEl.addEventListener('input', () => {
+      if (pendingCommentReq) {
+        const curNorm = normalizeCommentText(inputEl.value);
+        if (curNorm !== pendingCommentReq.normalizedText) {
+          pendingCommentReq = null;
+          commentSubmitError = '';
+        }
+      } else if (commentSubmitError) {
+        commentSubmitError = '';
+      }
+      updateCommentComposerUI();
+    });
+    inputEl.addEventListener('keydown', e => {
+      if (e.key !== 'Escape' && typeof e.stopPropagation === 'function') {
+        e.stopPropagation();
+      }
+      if (e.key === 'Enter' && e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        if (commentComposing || e.isComposing || e.keyCode === 229) return;
+        e.preventDefault();
+        if (e.repeat) return;
+        submitUserComment();
+      }
+    });
+    inputEl.addEventListener('keyup', e => {
+      if (e.key !== 'Escape' && typeof e.stopPropagation === 'function') {
+        e.stopPropagation();
+      }
+    });
+    inputEl.addEventListener('keypress', e => {
+      if (e.key !== 'Escape' && typeof e.stopPropagation === 'function') {
+        e.stopPropagation();
+      }
+    });
+    sendBtn.addEventListener('click', () => submitUserComment());
   }
 
   async function fetchTargetStatus(uuid) {
@@ -1551,12 +2067,22 @@
   }
 
   async function pollComments(sid) {
-    if (!isRustJointAvailable() || !sid || commentFetchBusy) return;
+    if (!isRustJointAvailable() || !sid) return;
+    if (commentFetchBusy) {
+      commentPollQueued = true;
+      return;
+    }
     const reqToken = commentPollGate.next();
     const sGen = sessionGen.current();
     commentFetchBusy = true;
+    commentPollQueued = false;
+    let shouldRunAgain = false;
     try {
-      const path = '/api/joint/' + sid + '/comments' + (commentCursor > 0 ? '?after=' + commentCursor : '');
+      const params = new URLSearchParams();
+      if (commentCursor > 0) params.set('after', String(commentCursor));
+      if (commentRevision > 0) params.set('since', String(commentRevision));
+      const qs = params.toString();
+      const path = '/api/joint/' + sid + '/comments' + (qs ? '?' + qs : '');
       const body = await api(path);
       if (!commentPollGate.isCurrent(reqToken) || !sessionGen.isCurrent(sGen)) return;
       if (!s || s.session_id !== sid || commentSessionId !== sid) return;
@@ -1567,7 +2093,16 @@
         // Session not started or expired; ignore silently until joint state reports.
       }
     } finally {
-      if (commentPollGate.isCurrent(reqToken)) commentFetchBusy = false;
+      if (commentPollGate.isCurrent(reqToken)) {
+        commentFetchBusy = false;
+        if (commentPollQueued && sessionGen.isCurrent(sGen) && s && s.session_id === sid) {
+          commentPollQueued = false;
+          shouldRunAgain = true;
+        }
+      }
+    }
+    if (shouldRunAgain) {
+      pollComments(sid);
     }
   }
 
@@ -2497,6 +3032,7 @@
   setupFileSelector();
   setupWorkInfoModal();
   setupApprovalModal();
+  setupCommentComposer();
 
   $('begin').onclick = () => command('start');
   $('stop').onclick = () => command('stop');
@@ -2544,6 +3080,12 @@
   window.openWorkInfoModal = openWorkInfoModal;
   window.closeWorkInfoModal = closeWorkInfoModal;
   window.pollJointNow = pollJointNow;
+  window.getCommentStateCounts = () => ({
+    items: commentItems.length,
+    ids: commentIds.size,
+    cards: commentCardsById.size,
+    requestIds: commentRequestIds.size,
+  });
   setVideoState('empty', null, '動画ファイルを選択してください');
   renderAutoMeta();
   detectCapabilities();

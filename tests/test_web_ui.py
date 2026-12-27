@@ -81,7 +81,12 @@ function makeEl(tag, id = '') {
     },
     append(...nodes) {
       for (const n of nodes) {
-        children.push(typeof n === 'string' ? { nodeType: 3, textContent: n } : n);
+        if (typeof n === 'string') {
+          children.push({ nodeType: 3, textContent: n });
+        } else {
+          n.parentNode = el;
+          children.push(n);
+        }
       }
       if (el.id === 'comments') el.scrollHeight += nodes.length * 120;
     },
@@ -90,6 +95,17 @@ function makeEl(tag, id = '') {
       el.append(...nodes);
       if (el.id === 'comments') el.scrollHeight = Math.max(100, nodes.length * 120);
     },
+    removeChild(node) {
+      const idx = children.indexOf(node);
+      if (idx >= 0) {
+        children.splice(idx, 1);
+        node.parentNode = null;
+      }
+    },
+    remove() {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    },
+    setSelectionRange(a, b) { el.selectionStart = a; el.selectionEnd = b; },
     setAttribute(k, v) { attrs.set(k, String(v)); },
     getAttribute(k) { return attrs.get(k); },
     removeAttribute(k) { attrs.delete(k); },
@@ -113,6 +129,8 @@ for (const [id, tag] of [
   ['net','span'], ['phase','span'], ['status','span'], ['clock','output'],
   ['panel','section'], ['stage','div'], ['splitter','div'],
   ['commentPane','aside'], ['commentCount','span'], ['comments','div'], ['jumpLatest','button'],
+  ['commentComposer','div'], ['commentStatusNote','p'], ['commentError','p'],
+  ['commentInput','textarea'], ['commentHint','span'], ['commentCharCount','span'], ['commentSend','button'],
   ['joint','section'], ['track','select'], ['connMode','span'], ['liveControls','div'], ['side','input'],
   ['approveTargetBtn','button'], ['approvalStatus','span'], ['approvalModal','div'], ['approvalTargetUuid','code'],
   ['approvalConfirmCheck','input'], ['confirmApproveBtn','button'], ['cancelApproveBtn','button'], ['approvalModalClose','button'],
@@ -216,6 +234,10 @@ const ctx = {
   Number,
   Math,
   AbortController,
+  Uint8Array,
+  Map,
+  Set,
+  crypto: require('node:crypto').webcrypto,
   location: { hash: '' },
   document: {
     get activeElement() { return activeEl; },
@@ -501,6 +523,7 @@ vm.runInContext(jsCode, ctx);
   assert.equal(sent.approved, true);
   assert.equal(byId.get('side').disabled, true);
   assert.equal(byId.get('fileTrigger').disabled, true);
+  assert.equal(byId.get('commentComposer').hidden, true, 'legacy/unknown mode must hide comment composer');
   console.log('UI_DOM_OK');
 })().catch(err => { console.error(err); process.exit(1); });
 
@@ -522,6 +545,19 @@ class UI(unittest.TestCase):
         self.assertIn('/css/theater.css', HTML)
         self.assertIn('/js/player.js', HTML)
         self.assertIn('/js/theater.js', HTML)
+        self.assertIn('id="commentPane"', HTML)
+        self.assertIn('<h2>コメント</h2>', HTML)
+        self.assertIn('class="comments-body"', HTML)
+        self.assertIn('id="commentComposer"', HTML)
+        self.assertIn('id="commentInput"', HTML)
+        self.assertIn('id="commentSend"', HTML)
+        self.assertIn('id="commentCharCount"', HTML)
+        self.assertIn('Ctrl+Enter', HTML)
+        self.assertNotIn('maxlength=', HTML.split('id="commentComposer"', 1)[1].split('</div>', 1)[0])
+        self.assertIn('.comments-body{', CSS)
+        self.assertIn('.comment-card--user{', CSS)
+        self.assertIn('.comment-card--muse{', CSS)
+        self.assertIn('.comment-composer{', CSS)
         self.assertIn('id="fileTrigger"', HTML)
         self.assertIn('動画ファイルを選択してください', HTML)
         self.assertIn('id="fileModal"', HTML)
@@ -559,6 +595,9 @@ class UI(unittest.TestCase):
         self.assertIn('@media (max-width:900px)', CSS)
         self.assertIsNone(re.search(r'z-index\s*:\s*-', CSS), 'negative z-index is forbidden')
         self.assertNotIn('innerHTML', JS)
+        self.assertIn('function canStopRustJoint(', JS)
+        self.assertIn('const canSend = visible && !commentSending && !isEmpty && !isOverLimit && !blockedReason;', JS)
+        self.assertIn('commentRequestIds.delete(removed.request_id)', JS)
 
     def test_js_syntax_and_dom_behavior(self):
         if not shutil.which('node'):

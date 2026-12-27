@@ -33,16 +33,30 @@
       <div id="splitter" class="splitter" role="separator" aria-orientation="vertical"
            aria-label="動画とコメント欄の幅を調整" aria-valuemin="50" aria-valuemax="82" aria-valuenow="72"
            tabindex="0" title="ドラッグして幅を調整（ダブルクリックで初期幅に戻す）"></div>
-      <aside id="commentPane" class="comment-pane" aria-label="Muse のコメント">
+      <aside id="commentPane" class="comment-pane" aria-label="コメント">
         <div class="comment-head">
-          <h2>Muse</h2>
+          <h2>コメント</h2>
           <span id="commentCount" class="comment-count">0件</span>
         </div>
         <div id="commentMissedNotice" class="comment-missed" role="status" hidden></div>
-        <div id="comments" class="comments-list" aria-live="polite">
-          <p class="comment-empty">まだコメントはありません。動画を再生して共同鑑賞を開始すると、バッチごとに感想が表示されます。</p>
+        <div class="comments-body">
+          <div id="comments" class="comments-list" aria-live="polite">
+            <p class="comment-empty">まだコメントはありません。動画を再生して共同鑑賞を開始すると、感想や発言が表示されます。</p>
+          </div>
+          <button id="jumpLatest" class="jump-latest" type="button" hidden>新着コメント ↓</button>
         </div>
-        <button id="jumpLatest" class="jump-latest" type="button" hidden>新着コメント ↓</button>
+        <div id="commentComposer" class="comment-composer" hidden>
+          <p id="commentStatusNote" class="comment-composer-note" role="status" hidden></p>
+          <p id="commentError" class="comment-composer-error" role="alert" hidden></p>
+          <label class="sr-only" for="commentInput">Muse へのコメント</label>
+          <textarea id="commentInput" class="comment-input" rows="2"
+                    placeholder="Muse へコメントを送る（Ctrl+Enter で送信、Enter で改行）"></textarea>
+          <div class="comment-composer-foot">
+            <span id="commentHint" class="comment-hint">Ctrl+Enter で送信 / Enter で改行</span>
+            <span id="commentCharCount" class="comment-char-count">0 / 500</span>
+            <button id="commentSend" class="comment-send" type="button" disabled>送信</button>
+          </div>
+        </div>
       </aside>
     </div>
 
