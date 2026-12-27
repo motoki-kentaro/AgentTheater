@@ -680,3 +680,67 @@ fn a_comment_needs_a_valid_acknowledgement() {
         assert_eq!(r.comment(reply), comment, "{reply:?}");
     }
 }
+
+#[test]
+fn a_comment_shares_the_flight_but_neither_ack_nor_sequence() {
+    let end = |comment: bool, outcome: Outcome<'_>| {
+        let mut s = ready();
+        let first = s.issue().unwrap();
+        let receipt = if comment {
+            s.begin_comment(&scope(), first.clone()).unwrap()
+        } else {
+            s.begin(&scope(), first.clone(), vec![id("a")]).unwrap()
+        };
+        assert_eq!(receipt.last, u64::from(!comment));
+        let next = s.issue().unwrap();
+        assert_eq!(
+            s.begin_comment(&scope(), next.clone()),
+            Err(DispatchError::Busy)
+        );
+        assert_eq!(
+            s.begin(&scope(), next.clone(), vec![id("v")]),
+            Err(DispatchError::Busy)
+        );
+        let state = s.finish(&first, outcome).unwrap();
+        let after = s.begin_comment(&scope(), next);
+        assert_eq!(after.is_err(), s.blocked());
+        (state, s.cursor(), s.blocked())
+    };
+    let good = [format!("ACK s1-b1 {}", 1), format!("ACK s1-b1 {}", 0)];
+    for comment in [false, true] {
+        let ack = good[usize::from(comment)].as_str();
+        let unknown = (Unknown, 0, true);
+        let failed = (Failed, 0, false);
+        let fine = |cursor, state| (state, cursor, false);
+        assert_eq!(
+            end(comment, Outcome::Reply(ack)),
+            if comment {
+                unknown
+            } else {
+                fine(1, Acknowledged)
+            }
+        );
+        assert_eq!(end(comment, Outcome::Reply("うん")), unknown);
+        assert_eq!(
+            end(comment, Outcome::Accepted),
+            if comment { fine(0, Accepted) } else { unknown }
+        );
+        assert_eq!(end(comment, Outcome::NotSent), failed);
+        assert_eq!(end(comment, Outcome::Uncertain), unknown);
+    }
+    // Identifiers are used up like those of batches, and the scope has to be the current one.
+    let mut s = ready();
+    let one = s.issue().unwrap();
+    s.begin_comment(&scope(), one.clone()).unwrap();
+    s.finish(&one, Outcome::Accepted).unwrap();
+    assert_eq!(
+        s.begin_comment(&scope(), one),
+        Err(DispatchError::Duplicate)
+    );
+    let two = s.issue().unwrap();
+    s.seek(Epoch(2)).unwrap();
+    assert_eq!(
+        s.begin_comment(&scope(), two),
+        Err(DispatchError::NotAllowed)
+    );
+}

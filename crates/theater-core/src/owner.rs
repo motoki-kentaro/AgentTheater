@@ -1,9 +1,13 @@
 //! The one task that owns every viewing. It never waits for decoders or models.
 use crate::{
-    delivery::{self, Fault, Launched, Linking, Plan, Prepared, Report, SessionHeader, Step},
+    delivery::{
+        self, Answered, Comment, Fault, Launched, Linking, Plan, Prepared, Report, SessionHeader,
+        Step,
+    },
     governor::{Governor, Level, Sample},
     joint::{
-        Answer, Batch, Candidate, Drivers, Entry, Reason, Refusal, Settings, Signal, Start, Status,
+        Answer, Batch, Candidate, Drivers, Entry, Reason, Refusal, Settings, Signal, Start, State,
+        Status,
     },
     viewing::{Offer, Viewing},
 };
@@ -49,11 +53,19 @@ pub(crate) enum Ask {
     Worker(crate::audio::Settings, Reply<()>),
     Preview(String, Box<delivery::ViewingContext>, Reply<SessionHeader>),
     Content(String, Box<delivery::Work>, Reply<()>),
+    /// Session, target, identifier of the request, and the words.
+    Say(
+        String,
+        Option<String>,
+        String,
+        String,
+        Reply<(Comment, bool)>,
+    ),
     Report(String, Reply<Box<Report>>),
     /// The three steps of a delivery, for the run of that number only.
     Plan(String, u64, Reply<Step>),
     Launch(Box<Plan>, Box<dyn Prepared>, Reply<Launched>),
-    Settle(String, BatchId, Result<String, Fault>, Reply<Delivery>),
+    Settle(String, BatchId, Result<Answered, Fault>, Reply<Delivery>),
     Halt(String, u64, Reason, Reply<()>),
     /// No session that used this target may use it again.
     Retire(String, oneshot::Sender<()>),
@@ -150,6 +162,8 @@ impl Owner {
                     Some(signal) = next(&mut signals) => views.signal(signal),
                     _ = tick.tick(), if views.engine.is_some() => views.tick(),
                 }
+                // However a joint viewing ended just now, what waited is not sent later.
+                views.views.iter_mut().for_each(delivery::sweep);
             }
         });
         Self(tx)
@@ -225,15 +239,14 @@ impl Views {
         let now = Instant::now();
         if let Some(e) = self.engine.as_mut() {
             let sample = e.sample();
-            let v = self.views.iter_mut().find(|v| v.joint.running());
+            let v = self.views.iter().find(|v| v.joint.running());
             // Work left behind by an earlier viewing is no reason to hold back the next.
-            let work = v
-                .as_ref()
-                .map(|v| v.joint.workload(now))
-                .unwrap_or_default();
+            let work = v.map(|v| v.joint.workload(now)).unwrap_or_default();
             let change = e.governor.assess(sample.as_ref(), &work, now);
-            if let Some(v) = v {
-                let verdict = (e.governor.level(), e.governor.cause());
+            let verdict = (e.governor.level(), e.governor.cause());
+            // After the end of the film there is no analysis left, but still a right to send.
+            let bound = |v: &&mut Viewing| v.joint.running() || v.joint.state == State::Completed;
+            for v in self.views.iter_mut().filter(bound) {
                 v.joint.govern(&mut v.domain, verdict, change, now);
             }
         }
@@ -318,6 +331,10 @@ impl Views {
             Ask::Content(id, work, reply) => {
                 let v = self.find(&id).ok_or(Refusal::Unknown);
                 let _ = reply.send(v.and_then(|v| delivery::content(v, *work)));
+            }
+            Ask::Say(id, target, request, text, reply) => {
+                let v = self.find(&id).ok_or(Refusal::Unknown);
+                let _ = reply.send(v.and_then(|v| delivery::say(v, target, request, &text)));
             }
             Ask::Report(id, reply) => {
                 let sample = self.engine.as_ref().and_then(|e| e.sample());

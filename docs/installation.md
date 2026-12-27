@@ -1,6 +1,6 @@
 # 導入手順
 
-AI と技術者が参照する、導入の正本です。対象は v0.1.0 Technical Preview です。
+AI と技術者が参照する、導入の正本です。対象は v0.2.0 Technical Preview です。
 
 書かれていない入手先やコマンドを、推測で補わないでください。
 
@@ -127,14 +127,14 @@ ls -l /run/musegadget/musegadget.sock
 
 ### 配布アーカイブ
 
-配布元は [GitHub Releases の v0.1.0](https://github.com/motoki-kentaro/AgentTheater/releases/tag/v0.1.0) だけです。次の2つを、同じフォルダーにダウンロードします。
+配布元は [GitHub Releases の v0.2.0](https://github.com/motoki-kentaro/AgentTheater/releases/tag/v0.2.0) だけです。次の2つを、同じフォルダーにダウンロードします。
 
-- `AgentTheater-v0.1.0-linux-x86_64.tar.gz`
-- `AgentTheater-v0.1.0-linux-x86_64.tar.gz.sha256`
+- `AgentTheater-v0.2.0-linux-x86_64.tar.gz`
+- `AgentTheater-v0.2.0-linux-x86_64.tar.gz.sha256`
 
 ```bash
-base=https://github.com/motoki-kentaro/AgentTheater/releases/download/v0.1.0
-name=AgentTheater-v0.1.0-linux-x86_64.tar.gz
+base=https://github.com/motoki-kentaro/AgentTheater/releases/download/v0.2.0
+name=AgentTheater-v0.2.0-linux-x86_64.tar.gz
 curl -fLO "$base/$name"
 curl -fLO "$base/$name.sha256"
 sha256sum -c "$name.sha256" && tar -xzf "$name"
@@ -145,7 +145,7 @@ sha256sum -c "$name.sha256" && tar -xzf "$name"
 展開したフォルダーは、好きな場所に置けます。`theater-core`、`audio-worker`、2つの `.so` は、同じフォルダーに置いたままにします。
 
 ```bash
-cd AgentTheater-v0.1.0-linux-x86_64
+cd AgentTheater-v0.2.0-linux-x86_64
 ldd ./theater-core ./audio-worker | grep 'not found'   # 何も表示されなければよい
 ```
 
@@ -157,6 +157,10 @@ ldd ./theater-core ./audio-worker | grep 'not found'   # 何も表示されな�
 4. 新しい `theater-core` を起動し、`state:` の行が前と同じ保存場所を指すことを確かめます。
 
 **更新のために `state_dir` を消したり、作り直したりしないでください。** v0.1.0 より前の試作版からの移行には対応していません。
+
+**v0.1.0 から v0.2.0 への更新：** 設定ファイルの項目とモデルは変わっていません。v0.1.0 の `config.toml`、`state_dir`、モデルをそのまま使えます。
+
+**v0.1.0 へは戻せなくなることがあります。** v0.2.0 でコメントを送り、受理されると、その配送ジャーナルを v0.1.0 は読めません。[古い版に戻したとき](troubleshooting.md#古い版に戻したとき)
 
 ## 4. モデル
 

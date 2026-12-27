@@ -103,6 +103,19 @@ impl Theater {
             .ask(|reply| Ask::Content(session.into(), Box::new(work), reply))
             .await?
     }
+    /// The viewer says something to the companion. It waits for its turn, and is sent at most
+    /// once. The same request again returns what it made the first time, and true.
+    pub async fn say(
+        &self,
+        session: &str,
+        target: Option<String>,
+        request: String,
+        text: String,
+    ) -> Result<(Comment, bool), Refusal> {
+        self.owner
+            .ask(|reply| Ask::Say(session.into(), target, request, text, reply))
+            .await?
+    }
     pub(crate) async fn report(&self, session: &str) -> Result<Box<Report>, Refusal> {
         self.owner
             .ask(|reply| Ask::Report(session.into(), reply))

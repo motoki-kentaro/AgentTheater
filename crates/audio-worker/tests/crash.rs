@@ -81,6 +81,7 @@ async fn core() {
     let mut muse = MuseAdapter::new(dir.join("sdk"), dir.join("outbox")).unwrap();
     // The stand-in ends three seconds after it was started.
     (muse.wait, muse.grace) = (5, Duration::from_secs(1));
+    muse.comment_wait = 5;
     muse.overtime = Duration::ZERO;
     let adapter = Hold {
         muse,
@@ -157,6 +158,24 @@ impl Desk {
             assert!(begun.elapsed() < Duration::from_secs(20), "{what}");
             sleep(Duration::from_millis(20)).await;
         }
+    }
+    /// The stand-in that says it is running. Its file exists before the number is in it.
+    async fn program(&self) -> String {
+        let whole = || self.read("pid").ends_with('\n');
+        self.until("the program", whole).await;
+        let pid = self.read("pid").trim().to_owned();
+        assert!(self.owns(&pid), "{pid:?} is not the program of this test");
+        pid
+    }
+    /// Whether this is the stand-in of this very test, whose directory nobody else uses, and
+    /// leads a group of its own.
+    fn owns(&self, pid: &str) -> bool {
+        let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let sdk = self.0.join("sdk");
+        let mine = |arg: &[u8]| arg == sdk.as_os_str().as_encoded_bytes();
+        pid.parse::<u32>().is_ok_and(|n| n > 1)
+            && line.split(|b| *b == 0).any(mine)
+            && group(pid).as_deref() == Some(pid)
     }
     /// Kind of every record, or how the delivery ended.
     fn story(&self) -> Vec<String> {
@@ -245,6 +264,12 @@ impl Drop for Core {
         let _ = self.child.wait();
     }
 }
+fn group(pid: &str) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Behind the name: state, parent, group.
+    let rest = stat.rsplit_once(") ")?.1;
+    rest.split(' ').nth(2).map(Into::into)
+}
 fn alive(pid: &str) -> bool {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
     stat.is_ok_and(|s| !s.contains(") Z "))
@@ -300,15 +325,13 @@ async fn killed_while_waiting_the_delivery_stays_unknown_until_released() {
     core.open().await;
     let old = core.session.clone();
     assert_eq!(core.start(true).await.0, 202);
-    desk.until("the program", || desk.0.join("pid").exists())
-        .await;
+    let program = desk.program().await;
     assert_eq!(core.target().await["state"], "in_flight");
     let (code, body) = core.release(&json!(format!("{old}-b1"))).await;
     assert_eq!((code, &body["code"]), (409, &json!("target_in_flight")));
     // A second Core cannot use the same journal.
     let second = desk.command("").stderr(Stdio::null()).status().unwrap();
     assert_eq!(second.code(), Some(3));
-    let program = desk.read("pid").trim().to_owned();
     let started = core.kill();
     assert!(
         started.contains(&program) && alive(&program),
@@ -398,4 +421,68 @@ async fn killed_after_the_record_of_the_answer() {
     let status = desk.command("").stderr(Stdio::null()).status().unwrap();
     assert!(!status.success());
     assert_eq!(fs::read(desk.0.join("muse.journal")).unwrap(), text);
+}
+
+/// Words of the viewer are as uncertain as anything else, and as certain once recorded.
+#[tokio::test]
+async fn killed_around_a_comment() {
+    let desk = Desk::new("ack").await;
+    let mut core = desk.core("").await;
+    core.open().await;
+    core.start(true).await;
+    desk.until("the header", || desk.story().len() == 3).await;
+    let say = async |core: &Core, digit: &str, text: &str| {
+        let ask = json!({"session_id":core.session,"target":TARGET,
+            "request_id":digit.repeat(32),"text":text});
+        assert_eq!(core.post("/api/joint/comment", ask).await.0, 202);
+    };
+    say(&core, "1", "ひみつの感想").await;
+    desk.until("the first", || desk.story().len() == 5).await;
+    core.kill();
+    // Taken and recorded: nothing is in doubt after another start.
+    fs::write(desk.0.join("comment-mode"), "hang").unwrap();
+    let mut core = desk.core("").await;
+    assert_eq!(core.target().await["state"], "open");
+    core.open().await;
+    core.start(true).await;
+    desk.until("the header", || desk.story().len() == 8).await;
+    say(&core, "2", "もうひとつ").await;
+    let program = desk.program().await;
+    // Written before the number of the program.
+    let child = desk.read("child").trim().to_owned();
+    assert_eq!(group(&child).as_ref(), Some(&program));
+    assert!(core.kill().contains(&program), "this Core started it");
+    let core = desk.core("").await;
+    let t = core.target().await;
+    assert_eq!(
+        (&t["state"], &t["quarantine"]["kinds"]),
+        (&json!("quarantined"), &json!(["USER_COMMENT"]))
+    );
+    let story = desk.story();
+    assert_eq!(
+        story[1..],
+        [
+            "sending",
+            "acknowledged",
+            "sending",
+            "accepted",
+            "approved",
+            "sending",
+            "acknowledged",
+            "sending",
+            "unknown"
+        ]
+    );
+    assert_eq!(desk.read("comments").lines().count(), 2, "never sent again");
+    let journal = desk.read("muse.journal");
+    assert!(!journal.contains("ひみつ") && !journal.contains("もうひとつ"));
+    // The stand-in outlives its Core. Looked at again, because numbers are used again.
+    assert!(desk.owns(&program), "it outlives the Core");
+    let all = format!("-{program}");
+    let done = Command::new("kill").args(["-9", "--", &all]).status();
+    assert!(done.unwrap().success());
+    desk.until("the end of the program", || {
+        !alive(&program) && !alive(&child)
+    })
+    .await;
 }

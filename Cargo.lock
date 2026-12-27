@@ -28,7 +28,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audio-worker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "ort",
@@ -1288,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "theater-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "rustix",
@@ -1307,11 +1307,11 @@ dependencies = [
 
 [[package]]
 name = "theater-domain"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "theater-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1321,7 +1321,7 @@ dependencies = [
 
 [[package]]
 name = "theater-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "command-fds",
  "getrandom 0.4.4",

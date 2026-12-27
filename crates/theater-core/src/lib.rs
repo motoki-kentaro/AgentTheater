@@ -117,6 +117,7 @@ async fn control(State(app): State<App>, uri: Uri, req: Request) -> Result<Respo
         "/api/joint"
         | "/api/joint/preview"
         | "/api/joint/content"
+        | "/api/joint/comment"
         | "/api/joint/targets/release" => {
             let Some(theater) = app.theater else {
                 return Ok(error(
@@ -229,6 +230,7 @@ fn routes(
         .route("/api/joint", post(control))
         .route("/api/joint/preview", post(control))
         .route("/api/joint/content", post(control))
+        .route("/api/joint/comment", post(control))
         .route("/api/joint/targets/release", post(control))
         .route("/api/joint/targets/{id}", get(delivery::api::target))
         .route("/api/joint/capabilities", get(delivery::api::capabilities))
