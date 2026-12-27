@@ -984,6 +984,119 @@ async fn heat_and_a_changed_file_drop_what_waits() {
     }
 }
 
+/// A host as warm as `heat` says, whose governor calms down quickly.
+fn oven(heat: &Arc<AtomicU64>) -> Settings {
+    let h = heat.clone();
+    let mut s = settings("fake_normal");
+    s.governor.probe = host(move || Sample {
+        celsius: Some(h.load(Ordering::Relaxed) as f64),
+        ..calm()
+    });
+    (s.governor.up, s.governor.down) = (ms(100), ms(100));
+    s
+}
+const HOT: State = State::Stopped(Reason::Overload(Cause::Temperature));
+
+#[tokio::test]
+async fn heat_after_the_end_of_the_film_stops_it_too() {
+    let heat = Arc::new(AtomicU64::new(50));
+    let talk = Talk::new(100, 1500);
+    let mut v = viewer(oven(&heat), talk.settings()).await;
+    v.join(Join::default()).await;
+    v.play(48_000).await;
+    v.completed().await;
+    let ended = || talk.story().iter().any(|(k, _)| k.ends_with("SESSION_END"));
+    v.wait("the end", ended).await;
+    v.settled().await;
+    // Less than that is shown, and neither ends it nor makes a delivery of its own.
+    let before = talk.len();
+    heat.store(86, Ordering::Relaxed);
+    let s = v.until(|s| s.level == Level::Degraded).await;
+    assert_eq!(
+        (s.state, s.cause),
+        (State::Completed, Some(Cause::Temperature))
+    );
+    v.say(None, "送信中").await;
+    v.wait("the first", || talk.said().len() == 1).await;
+    assert_eq!(talk.len(), before + 1);
+    v.say(None, "待機中").await;
+    heat.store(95, Ordering::Relaxed);
+    let s = v.until(|s| s.state != State::Completed).await;
+    assert_eq!((s.state, s.level), (HOT, Level::SafeStop));
+    // What has started gets its answer, the other one never leaves, and nothing is taken.
+    assert_eq!(
+        v.fates().await,
+        fates(&[("送信中", "sending"), ("待機中", "not_sent")])
+    );
+    let refused = async |v: &Viewer| {
+        let (code, body) = v.post(&v.ask(None, "あと")).await;
+        assert_eq!((code, &body["code"]), (409, &json!("not_running")));
+    };
+    refused(&v).await;
+    v.settled().await;
+    let last = fates(&[("送信中", "accepted"), ("待機中", "not_sent")]);
+    assert_eq!(v.fates().await, last);
+    v.seek(10_000).await;
+    v.send("pause").await;
+    let again = v.theater.join(&v.session, Join::default()).await;
+    assert!(again.is_err(), "still too hot");
+    // Three steps back to normal, and nothing goes on by itself.
+    heat.store(50, Ordering::Relaxed);
+    let begun = Instant::now();
+    while begun.elapsed() < ms(4000) {
+        v.send("heartbeat").await;
+        sleep(ms(100)).await;
+    }
+    assert_eq!(v.status().await.state, HOT);
+    refused(&v).await;
+    assert_eq!((talk.len(), v.fates().await), (before + 1, last));
+    // Only the viewer starts it again, and what was withdrawn stays so.
+    v.join(Join::default()).await;
+    assert_eq!(v.status().await.level, Level::Normal);
+    v.say(None, "再開後").await;
+    v.wait("the new one", || talk.said().len() == 2).await;
+    assert_eq!(talk.said(), ["送信中", "再開後"]);
+}
+
+#[tokio::test]
+async fn heat_after_the_end_of_the_film_starts_no_program() {
+    let heat = Arc::new(AtomicU64::new(50));
+    let sdk = Sdk::new("reply");
+    let gate = Gate::new(sdk.muse(), true);
+    let mut v = viewer(oven(&heat), sdk.settings(gate.clone())).await;
+    v.join(live(TARGET)).await;
+    v.play(48_000).await;
+    v.completed().await;
+    let ended = || {
+        let all = sdk.records();
+        let end = |r: &&Value| r["kinds"].to_string().contains("SESSION_END");
+        let batch = all.iter().find(end).map(|r| r["batch"].clone());
+        batch.is_some_and(|b| {
+            all.iter()
+                .any(|r| r["batch"] == b && r["end"] == "acknowledged")
+        })
+    };
+    v.wait("the end", ended).await;
+    v.settled().await;
+    let calls = sdk.read("calls");
+    // Composed already, but not started.
+    v.say(Some(TARGET), "a").await;
+    v.wait("the comment", || gate.reached()).await;
+    v.say(Some(TARGET), "b").await;
+    heat.store(95, Ordering::Relaxed);
+    v.until(|s| s.state == HOT).await;
+    gate.open();
+    v.wait("the withdrawal", || sdk.ends() == ["not_sent"])
+        .await;
+    sleep(ms(500)).await;
+    assert_eq!(
+        v.fates().await,
+        fates(&[("a", "not_sent"), ("b", "not_sent")])
+    );
+    assert_eq!((sdk.read("calls"), sdk.heard().len()), (calls, 0));
+    assert_eq!(sdk.ends(), ["not_sent"]);
+}
+
 #[tokio::test]
 async fn waiting_for_words_is_no_load() {
     let talk = Talk::new(0, 1500);
