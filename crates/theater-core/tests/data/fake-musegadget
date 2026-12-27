@@ -11,6 +11,29 @@ for last; do
 done
 # What the journal said before this program was started.
 [ -f "$d/muse.journal" ] && cp "$d/muse.journal" "$d/seen"
+if head -n 1 "$d/message" | grep -q ' USER_COMMENT$'; then
+    # Asks for no ACK. The file `comment-mode` says how to behave, silence without it.
+    echo "$(tail -n 1 "$d/message")" >> "$d/comments"
+    case $(cat "$d/comment-mode" 2> /dev/null) in
+    reply) echo "そうだね" ;;
+    acked)
+        batch=$(sed -n 's/.*"batch":"\([^"]*\)".*/\1/p' "$d/message" | head -n 1)
+        printf 'ACK %s 9\nそうだね\n' "$batch" ;;
+    partial) echo "途中まで"; exit 3 ;;
+    none) exit 3 ;;
+    fail) echo "はい"; exit 1 ;;
+    usage) exit 2 ;;
+    signal) kill -9 $$ ;;
+    binary) printf 'は\377い\n' ;;
+    long) head -c 100000 /dev/zero | tr '\0' x ;;
+    hang)
+        sleep 60 &
+        echo $! > "$d/child"
+        echo $$ > "$d/pid"
+        wait ;;
+    esac
+    exit 0
+fi
 ack=$(tail -n 1 "$d/message")
 echo "$ack" >> "$d/acks"
 case $(cat "$d/mode") in

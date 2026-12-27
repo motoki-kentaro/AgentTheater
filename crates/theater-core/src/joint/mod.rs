@@ -200,6 +200,16 @@ pub enum Refusal {
     Epoch,
     #[error("nothing is delivered in this session")]
     NotLinked,
+    #[error("there is nothing in this comment")]
+    CommentEmpty,
+    #[error("the comment is too long")]
+    CommentLong,
+    #[error("this session sends to another target")]
+    TargetMismatch,
+    #[error("the identifier of this request was used for other words")]
+    RequestConflict,
+    #[error("too many comments are waiting")]
+    QueueFull,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -701,7 +711,7 @@ impl Joint {
         Workload {
             behind: self.behind(),
             backlog: self.store.pressed,
-            waiting: self.store.waiting(now).as_secs_f64(),
+            waiting: self.store.strain(now).as_secs_f64(),
         }
     }
     /// Called at regular intervals with the verdict of the governor.
@@ -997,6 +1007,15 @@ impl Joint {
         self.remember(domain);
         receipt
     }
+    /// Begins a delivery of words of the viewer. It holds no events.
+    pub fn commit_comment(
+        &mut self,
+        domain: &mut Session,
+        batch: &theater_domain::BatchId,
+        now: Instant,
+    ) -> Option<theater_domain::Receipt> {
+        self.store.commit_comment(domain, batch, now).ok()
+    }
     /// The next batch for delivery, or None when there is nothing to send now.
     pub fn dispatch(
         &mut self,
@@ -1031,7 +1050,7 @@ impl Joint {
             .finish(domain, batch, answer)
             .ok_or(Refusal::NoBatch)?;
         // One entry per batch would push everything else out.
-        if before != Some(state) {
+        if before != Some(state) && state != theater_domain::Delivery::Accepted {
             self.note(Note::Delivery(state));
         }
         if domain.blocked() {

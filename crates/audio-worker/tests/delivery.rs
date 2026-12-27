@@ -73,7 +73,7 @@ fn mock(delay: u64) -> (delivery::Settings, Log) {
     let mock = MockAdapter::scripted(move |p| {
         let mut calls = l.0.lock().unwrap();
         calls.push((Instant::now(), p.clone()));
-        let remark = format!("{}\n感想{}", p.ack, calls.len());
+        let remark = format!("{}\n感想{}", p.ack.as_ref().unwrap(), calls.len());
         (Duration::from_millis(delay), Outcome::Reply(remark))
     });
     let settings = delivery::Settings {
@@ -201,13 +201,14 @@ async fn the_header_goes_first_and_the_film_follows_to_its_end() {
     let (mut next, mut shown, mut heard) = (1, 0, 0);
     for (i, (_, p)) in calls.iter().enumerate() {
         assert!(!p.message.contains(v.dir.dir.to_str().unwrap()) && !p.message.contains(".mp4"));
-        assert_eq!(p.message.lines().last(), Some(p.ack.as_str()));
+        let ack = p.ack.as_deref().unwrap();
+        assert_eq!(p.message.lines().last(), Some(ack));
         let all = data(p);
         for seq in all.iter().filter_map(|v| v["seq"].as_u64()) {
             assert_eq!(seq, next);
             next += 1;
         }
-        assert!(p.ack.ends_with(&format!(" {}", next - 1)));
+        assert!(ack.ends_with(&format!(" {}", next - 1)));
         let frames = all.iter().filter(|v| v["event"] == "frame").count();
         assert_eq!(
             (frames > 0, i == 0 && frames > 0),
@@ -699,7 +700,7 @@ impl AgentAdapter for Gate {
 impl Prepared for Held {
     fn launch(self: Box<Self>) -> io::Result<Running> {
         self.1.fetch_add(1, Ordering::SeqCst);
-        let ack = self.0.ack;
+        let ack = self.0.ack.unwrap();
         Ok(Box::pin(async move { Outcome::Reply(ack) }))
     }
 }
@@ -1053,7 +1054,7 @@ impl AgentAdapter for Recorder {
 impl Prepared for Recorded {
     fn launch(self: Box<Self>) -> io::Result<Running> {
         let Self(parcel, r) = *self;
-        let ack = parcel.ack.clone();
+        let ack = parcel.ack.clone().unwrap();
         r.left.lock().unwrap().push(Left {
             at: Instant::now(),
             parcel,
@@ -1245,7 +1246,10 @@ async fn comments_are_bounded_and_new_ones_still_arrive() {
         } else {
             format!("\n感想{n}")
         };
-        (Duration::ZERO, Outcome::Reply(format!("{}{remark}", p.ack)))
+        (
+            Duration::ZERO,
+            Outcome::Reply(format!("{}{remark}", p.ack.as_ref().unwrap())),
+        )
     });
     let delivery = delivery::Settings {
         mock,

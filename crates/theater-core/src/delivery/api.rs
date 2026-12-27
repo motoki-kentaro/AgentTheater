@@ -1,7 +1,7 @@
 //! What the player page sees and may ask for.
 use super::{
-    COMMENT, COMMENTS, Comment, Fault, Join, Notice, Opened, PROTOCOL, SessionHeader, Standing,
-    ViewingContext, Work, context::nullable,
+    Author, COMMENT, COMMENTS, Comment, Fault, Join, Notice, Opened, PROTOCOL, QUEUE, Said,
+    SessionHeader, Standing, UTTERANCE, ViewingContext, Work, context::nullable,
 };
 use crate::{
     App,
@@ -23,6 +23,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub(crate) struct Report {
     pub comments: Vec<Comment>,
+    /// Of the comments, at the same moment.
+    pub revision: u64,
     pub view: Value,
 }
 
@@ -31,6 +33,7 @@ fn delivery(state: Delivery) -> &'static str {
         Delivery::Pending => "pending",
         Delivery::Sending => "sending",
         Delivery::Acknowledged => "acknowledged",
+        Delivery::Accepted => "accepted",
         Delivery::Failed => "failed",
         Delivery::Unknown => "unknown",
         Delivery::Discarded => "discarded",
@@ -92,10 +95,31 @@ fn track(t: &TrackState) -> Value {
 fn kinds(list: &[Notice]) -> Vec<&'static str> {
     list.iter().map(|k| k.name()).collect()
 }
+fn said(state: Said) -> &'static str {
+    match state {
+        Said::Queued => "queued",
+        Said::Sending => "sending",
+        Said::Accepted => "accepted",
+        Said::NotSent => "not_sent",
+        Said::Unknown => "unknown",
+    }
+}
+/// What can still change about a comment.
+fn update(c: &Comment) -> Value {
+    json!({
+        "comment_id": c.id, "state": c.state.map(said), "revision": c.revision,
+        "batch_id": c.batch, "delivery": c.delivery,
+    })
+}
 fn comment(c: &Comment) -> Value {
     json!({
         "comment_id": c.id, "session_id": c.session, "batch_id": c.batch,
-        "delivery": c.delivery,
+        "delivery": c.delivery, "revision": c.revision,
+        "author": match c.author {
+            Author::User => "user",
+            Author::Muse => "muse",
+        },
+        "state": c.state.map(said), "request_id": c.request,
         "media_start_ms": c.span.map(|s| s.0), "media_end_ms": c.span.map(|s| s.1),
         "received_at": c.received, "text": c.text, "truncated": c.cut,
     })
@@ -120,7 +144,8 @@ pub(crate) fn report(v: &Viewing, s: Status, now: Instant) -> Report {
     let waiting = link.and_then(|l| l.waiting());
     let state = match (s.backlog.blocked, waiting) {
         (true, _) => "blocked",
-        (_, Some(_)) => "awaiting_ack",
+        (_, Some((_, true))) => "awaiting_comment",
+        (_, Some((_, false))) => "awaiting_ack",
         _ => "idle",
     };
     let d = s.dropped;
@@ -150,10 +175,11 @@ pub(crate) fn report(v: &Viewing, s: Status, now: Instant) -> Report {
         "work": link.map(|l| l.work()),
         "delivery": {
             "state": state,
-            "waiting_ms": waiting.map(|t| now.duration_since(t).as_millis() as u64),
+            "waiting_ms": waiting.map(|(t, _)| now.duration_since(t).as_millis() as u64),
             "last": latest,
             "started": link.map_or(0, |l| l.attempts),
             "acknowledged": link.map_or(0, |l| l.acknowledged),
+            "accepted": link.map_or(0, |l| l.accepted),
             "cursor": v.domain.cursor(),
             "pending": s.backlog.pending,
             "oldest_ms": s.backlog.oldest.as_millis() as u64,
@@ -184,6 +210,7 @@ pub(crate) fn report(v: &Viewing, s: Status, now: Instant) -> Report {
         },
         "comments": {
             "count": link.map_or(0, |l| l.comments.len()),
+            "queued": link.map_or(0, |l| l.queued()),
             "latest_id": link.and_then(|l| l.comments.back()).map(|c| c.id),
         },
     });
@@ -193,6 +220,7 @@ pub(crate) fn report(v: &Viewing, s: Status, now: Instant) -> Report {
     }
     Report {
         comments: all,
+        revision: link.map_or(0, |l| l.revision),
         view,
     }
 }
@@ -240,6 +268,8 @@ pub(crate) fn overlay(v: &Viewing, view: &mut Value, now: Instant) {
     let comments: Vec<_> = l
         .comments
         .iter()
+        // That page cannot tell who said it.
+        .filter(|c| c.author == Author::Muse)
         .map(|c| {
             json!({
                 "batch": c.delivery, "text": c.text,
@@ -329,6 +359,27 @@ fn refuse(r: Refusal) -> Response {
         NoAdapter => (403, "no_live", "このサーバーではMuseへの送信が無効です"),
         Journal => (503, "journal", "配送記録を保存できないため送信できません"),
         NotLinked => (409, "not_running", "共同鑑賞が稼働していません"),
+        CommentEmpty => (400, "comment_empty", "コメントを入力してください"),
+        CommentLong => (
+            400,
+            "comment_too_long",
+            "コメントが長すぎます。500文字以内で入力してください",
+        ),
+        TargetMismatch => (
+            409,
+            "target_mismatch",
+            "このセッションで承認した送信先と一致しません",
+        ),
+        RequestConflict => (
+            409,
+            "request_conflict",
+            "この要求IDは別のコメントに使用済みです",
+        ),
+        QueueFull => (
+            409,
+            "comment_queue_full",
+            "送信待ちのコメントが上限に達しています。しばらく待ってください",
+        ),
         NotCandidate | InFlight | NoBatch => (409, "conflict", "現在の状態では実行できません"),
     };
     let status = Code::from_u16(status).unwrap_or(Code::INTERNAL_SERVER_ERROR);
@@ -383,6 +434,17 @@ struct Content {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Say {
+    session_id: String,
+    /// Has to be named, null for the mock.
+    #[serde(deserialize_with = "Option::deserialize")]
+    target: Option<String>,
+    /// Chosen by the page, 32 hexadecimal digits in lower case.
+    request_id: String,
+    text: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Release {
     target: String,
     /// The delivery the user was told about.
@@ -394,6 +456,7 @@ pub(crate) async fn command(theater: &Theater, owner: &Owner, path: &str, p: Val
     let done = match path {
         "/api/joint/preview" => preview(theater, p).await,
         "/api/joint/content" => content(theater, p).await,
+        "/api/joint/comment" => say(theater, p).await,
         "/api/joint/targets/release" => release(theater, p).await,
         _ => switch(theater, owner, p).await,
     };
@@ -448,6 +511,18 @@ async fn content(theater: &Theater, p: Value) -> Result<Response, Response> {
     done.map_err(refuse)?;
     let report = theater.report(&p.session_id).await.map_err(refuse)?;
     Ok((Code::ACCEPTED, Json(report.view)).into_response())
+}
+async fn say(theater: &Theater, p: Value) -> Result<Response, Response> {
+    let p: Say = parse(p)?;
+    let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if p.request_id.len() != 32 || !p.request_id.bytes().all(hex) {
+        return Err(malformed());
+    }
+    let made = theater.say(&p.session_id, p.target, p.request_id, p.text);
+    let (made, again) = made.await.map_err(refuse)?;
+    let code = if again { Code::OK } else { Code::ACCEPTED };
+    let body = json!({"comment": comment(&made), "duplicate": again});
+    Ok((code, Json(body)).into_response())
 }
 async fn release(theater: &Theater, p: Value) -> Result<Response, Response> {
     let p: Release = parse(p)?;
@@ -510,6 +585,7 @@ pub(crate) async fn capabilities(State(app): State<App>) -> Response {
         "limits": {
             "viewing_id": 120, "title": 120, "episode": 40, "genre": 40,
             "request_bytes": 4096, "comments": COMMENTS, "comment_chars": COMMENT,
+            "user_comment_chars": UTTERANCE, "user_comment_queue": QUEUE,
         },
     }))
     .into_response()
@@ -521,22 +597,30 @@ pub(crate) async fn state(State(app): State<App>, Path(sid): Path<String>) -> Re
     };
     read().await.unwrap_or_else(|refusal: Response| refusal)
 }
-/// Those after `after`, oldest first.
+/// Those after `after`, oldest first. Of those up to there, what changed after revision `since`.
 pub(crate) async fn comments(
     State(app): State<App>,
     Path(sid): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let read = async || {
-        let after = match q.get("after") {
-            Some(n) => n.parse::<u64>().map_err(|_| malformed())?,
-            None => 0,
+        let number = |key| match q.get(key) {
+            Some(n) => n.parse::<u64>().map(Some).map_err(|_| malformed()),
+            None => Ok(None),
         };
-        let all = theater(&app)?.comments(&sid).await.map_err(refuse)?;
+        let after = number("after")?.unwrap_or(0);
+        let since = number("since")?;
+        let report = theater(&app)?.report(&sid).await.map_err(refuse)?;
+        let all = report.comments;
+        let changed = |c: &&Comment| {
+            c.author == Author::User && c.id <= after && since.is_some_and(|n| c.revision > n)
+        };
+        let updates: Vec<_> = all.iter().filter(changed).map(update).collect();
         let new: Vec<_> = all.iter().filter(|c| c.id > after).map(comment).collect();
         let oldest = all.first().map_or(0, |c| c.id);
         let body = json!({
             "session_id": sid, "comments": new,
+            "revision": report.revision, "updates": updates,
             // Said after `after`, and no longer kept.
             "missed": oldest.saturating_sub(after.saturating_add(1)),
             "oldest_id": all.first().map(|c| c.id), "latest_id": all.last().map(|c| c.id),

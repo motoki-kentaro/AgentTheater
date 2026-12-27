@@ -87,6 +87,8 @@ impl Dropped {
 pub enum Answer {
     /// Everything the other side replied after a clean transport exit.
     Reply(String),
+    /// It arrived, and no ACK was asked for.
+    Accepted,
     /// Provably nothing was sent.
     NotSent,
     /// Anything else. Ends the joint viewing for good.
@@ -137,6 +139,8 @@ struct Flight {
     epoch: Epoch,
     batch: BatchId,
     items: Vec<Held>,
+    /// Words of the viewer. The other side may take its time, or not answer at all.
+    comment: bool,
 }
 #[derive(Default)]
 pub(super) struct Store {
@@ -338,6 +342,25 @@ impl Store {
             epoch: scope.epoch,
             batch: batch.clone(),
             items,
+            comment: false,
+        });
+        Ok(receipt)
+    }
+    /// The same flight, for words of the viewer. Nothing that was perceived is touched.
+    pub fn commit_comment(
+        &mut self,
+        domain: &mut Session,
+        batch: &BatchId,
+        now: Instant,
+    ) -> Result<Receipt, DispatchError> {
+        let scope = domain.playback().scope().clone();
+        let receipt = domain.begin_comment(&scope, batch.clone())?;
+        self.flight = Some(Flight {
+            since: now,
+            epoch: scope.epoch,
+            batch: batch.clone(),
+            items: vec![],
+            comment: true,
         });
         Ok(receipt)
     }
@@ -387,6 +410,7 @@ impl Store {
                 batch,
                 match answer {
                     Answer::Reply(text) => theater_domain::Outcome::Reply(text),
+                    Answer::Accepted => theater_domain::Outcome::Accepted,
                     Answer::NotSent => theater_domain::Outcome::NotSent,
                     Answer::Uncertain => theater_domain::Outcome::Uncertain,
                 },
@@ -400,13 +424,26 @@ impl Store {
                 self.remember(f.epoch, h);
             }
         }
-        self.last = Some(state);
+        // Says nothing about the batches, which `last` is about.
+        if state != Delivery::Accepted {
+            self.last = Some(state);
+        }
         Some(state)
     }
     pub fn waiting(&self, now: Instant) -> Duration {
         self.flight
             .as_ref()
             .map_or(Duration::ZERO, |f| now.duration_since(f.since))
+    }
+    /// The part of `waiting` that tells something about the load. Silence after words of the
+    /// viewer is nothing unusual.
+    pub fn strain(&self, now: Instant) -> Duration {
+        let comment = self.flight.as_ref().is_some_and(|f| f.comment);
+        if comment {
+            Duration::ZERO
+        } else {
+            self.waiting(now)
+        }
     }
     pub fn backlog(&self, domain: &Session, position: MediaMs, now: Instant) -> Backlog {
         let oldest = self.held.values().map(|h| h.age(position)).max();
@@ -742,6 +779,32 @@ mod tests {
             .finish(&mut b.domain, &batch.id, &Answer::NotSent)
             .unwrap();
         assert!(weak.upgrade().is_none());
+    }
+    #[test]
+    fn silence_after_a_comment_is_no_strain() {
+        let mut b = Bench::new();
+        let id = b.put("cut", 1);
+        b.watch(2000);
+        let (now, s) = (Instant::now(), b.s.clone());
+        let later = now + Duration::from_secs(30);
+        let batch = b.domain.issue().unwrap();
+        b.store.commit_comment(&mut b.domain, &batch, now).unwrap();
+        assert_eq!(b.store.waiting(later), Duration::from_secs(30));
+        assert_eq!(b.store.strain(later), Duration::ZERO);
+        // One flight for both kinds, and the event is untouched.
+        let next = b.store.dispatch(&mut b.domain, MediaMs(2000), &s, now);
+        assert!(next.is_none() && b.domain.state(&id) == Some(Delivery::Pending));
+        let done = b.store.finish(&mut b.domain, &batch, &Answer::Accepted);
+        assert_eq!((done, b.store.last), (Some(Delivery::Accepted), None));
+        let batch = b
+            .store
+            .dispatch(&mut b.domain, MediaMs(2000), &s, now)
+            .unwrap();
+        assert_eq!(b.store.strain(later), Duration::from_secs(30));
+        // Its arrival alone is not enough for a batch.
+        let done = b.store.finish(&mut b.domain, &batch.id, &Answer::Accepted);
+        assert_eq!(done, Some(Delivery::Unknown));
+        assert!(b.domain.blocked());
     }
     #[test]
     fn a_batch_holds_the_current_scene() {

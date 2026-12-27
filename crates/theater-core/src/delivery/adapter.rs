@@ -5,8 +5,9 @@ use std::{fmt, future::Future, io, pin::Pin, sync::Arc, time::Duration};
 #[derive(Clone)]
 pub struct Parcel {
     pub batch: String,
-    /// First line of a valid answer.
-    pub ack: String,
+    /// First line of a valid answer. None if no acknowledgement is asked for, and then the
+    /// arrival alone counts.
+    pub ack: Option<String>,
     pub message: String,
     /// A JPEG of at most 2 MiB.
     pub sheet: Option<Arc<Vec<u8>>>,
@@ -47,6 +48,12 @@ pub enum Fault {
 pub enum Outcome {
     /// Complete answer after a normal end. Whether it holds a valid ACK is not decided here.
     Reply(String),
+    /// It arrived, for a parcel without `ack` only. The text may be empty, and is only a part
+    /// of the answer unless `complete`.
+    Accepted {
+        text: String,
+        complete: bool,
+    },
     Uncertain(Fault),
 }
 /// Dropping it kills whatever still runs.
@@ -81,15 +88,16 @@ impl MockAdapter {
 impl Default for MockAdapter {
     fn default() -> Self {
         Self::scripted(|p| {
-            let comment = if p.sheet.is_some() {
-                "\n（モック応答です。実際には送信していません）"
-            } else {
-                ""
+            const REMARK: &str = "（モック応答です。実際には送信していません）";
+            let outcome = match &p.ack {
+                Some(ack) if p.sheet.is_some() => Outcome::Reply(format!("{ack}\n{REMARK}")),
+                Some(ack) => Outcome::Reply(ack.clone()),
+                None => Outcome::Accepted {
+                    text: REMARK.into(),
+                    complete: true,
+                },
             };
-            (
-                Duration::from_secs(2),
-                Outcome::Reply(format!("{}{comment}", p.ack)),
-            )
+            (Duration::from_secs(2), outcome)
         })
     }
 }

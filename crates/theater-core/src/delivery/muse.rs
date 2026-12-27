@@ -4,7 +4,10 @@
 //! tell neither whether a session exists nor what kind of chat it is.
 //!
 //! Exit 0 is a complete answer. 1 covers undelivered and unknown alike, 3 a partial or missing
-//! answer. Both leave the fate open.
+//! answer. Both leave the fate open where an ACK is needed.
+//!
+//! With `--wait`, 0 and 3 come only after the server took the message. That is enough for a
+//! parcel that asks for no ACK. The words on stderr are never relied on.
 use super::adapter::{AgentAdapter, Fault, Outcome, Parcel, Prepared, Running};
 use rustix::{
     fs::{AtFlags, Dir, FileType, MemfdFlags, Mode, OFlags, memfd_create, open, statat, unlinkat},
@@ -36,6 +39,8 @@ pub struct MuseAdapter {
     outbox: PathBuf,
     /// Whole seconds the program waits for an answer, 1 to 600.
     pub wait: u16,
+    /// The same for a parcel that asks for no ACK.
+    pub comment_wait: u16,
     /// Added before the program is killed.
     pub grace: Duration,
     /// How long the program may take on top of `wait` when nobody is left to kill it. Its
@@ -65,6 +70,7 @@ impl MuseAdapter {
             program,
             outbox,
             wait: 45,
+            comment_wait: 30,
             grace: Duration::from_secs(10),
             overtime: Duration::from_secs(45),
         };
@@ -158,10 +164,12 @@ struct Call {
     command: Command,
     picture: Option<Picture>,
     limit: Duration,
+    /// Whether an ACK is expected.
+    ack: bool,
 }
 impl AgentAdapter for MuseAdapter {
     fn linger(&self) -> Duration {
-        Duration::from_secs(self.wait.into()) + self.overtime
+        Duration::from_secs(self.wait.max(self.comment_wait).into()) + self.overtime
     }
     fn prepare(&self, parcel: &Parcel) -> io::Result<Box<dyn Prepared>> {
         let refuse = || io::Error::from(io::ErrorKind::InvalidInput);
@@ -170,7 +178,9 @@ impl AgentAdapter for MuseAdapter {
             .as_deref()
             .filter(|t| valid_target(t))
             .ok_or_else(refuse)?;
-        if !(1..=600).contains(&self.wait) {
+        let ack = parcel.ack.is_some();
+        let wait = if ack { self.wait } else { self.comment_wait };
+        if !(1..=600).contains(&wait) {
             return Err(refuse());
         }
         // The whole message is there before the program is. So it cannot be cut off half way,
@@ -186,7 +196,7 @@ impl AgentAdapter for MuseAdapter {
         let mut command = Command::new(&self.program);
         command
             .args(["send-user-msg", "--session-id", target, "--wait"])
-            .arg(self.wait.to_string());
+            .arg(wait.to_string());
         if let Some(p) = &picture {
             command.arg("--image").arg(&p.path);
         }
@@ -200,7 +210,8 @@ impl AgentAdapter for MuseAdapter {
         Ok(Box::new(Call {
             command,
             picture,
-            limit: Duration::from_secs(self.wait.into()) + self.grace,
+            limit: Duration::from_secs(wait.into()) + self.grace,
+            ack,
         }))
     }
 }
@@ -228,10 +239,10 @@ impl Prepared for Call {
         let mut child = self.command.spawn()?;
         let output = child.stdout.take();
         let mut group = Group(child);
-        let (limit, picture) = (self.limit, self.picture);
+        let (limit, ack, picture) = (self.limit, self.ack, self.picture);
         Ok(Box::pin(async move {
             let _picture = picture;
-            let outcome = match timeout(limit, answer(&mut group, output)).await {
+            let outcome = match timeout(limit, answer(&mut group, output, ack)).await {
                 Ok(outcome) => outcome,
                 Err(_) => Outcome::Uncertain(Fault::Timeout),
             };
@@ -241,7 +252,7 @@ impl Prepared for Call {
         }))
     }
 }
-async fn answer(group: &mut Group, output: Option<impl AsyncRead + Unpin>) -> Outcome {
+async fn answer(group: &mut Group, output: Option<impl AsyncRead + Unpin>, ack: bool) -> Outcome {
     let Some(output) = output else {
         return Outcome::Uncertain(Fault::Io);
     };
@@ -260,6 +271,13 @@ async fn answer(group: &mut Group, output: Option<impl AsyncRead + Unpin>) -> Ou
     let Ok(status) = group.0.wait().await else {
         return Outcome::Uncertain(Fault::Io);
     };
+    if let (false, Some(code @ (0 | 3))) = (ack, status.code()) {
+        // It arrived, whatever the answer looks like.
+        return Outcome::Accepted {
+            text: String::from_utf8_lossy(&data).into_owned(),
+            complete: code == 0,
+        };
+    }
     if !status.success() {
         return Outcome::Uncertain(Fault::Exit(status.code()));
     }
@@ -272,6 +290,7 @@ async fn answer(group: &mut Group, output: Option<impl AsyncRead + Unpin>) -> Ou
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delivery::message;
     use std::{os::unix::fs::symlink, time::Instant};
 
     const TARGET: &str = "01234567-89ab-cdef-0123-456789abcdef";
@@ -303,7 +322,7 @@ mod tests {
     fn parcel(sheet: Option<Vec<u8>>) -> Parcel {
         Parcel {
             batch: "s-b1".into(),
-            ack: "ACK s-b1 3".into(),
+            ack: Some("ACK s-b1 3".into()),
             message: "本文 $(touch x) `y` \"z\"\nACK s-b1 3".into(),
             sheet: sheet.map(Arc::new),
             target: Some(TARGET.into()),
@@ -463,6 +482,47 @@ mod tests {
             let outcome = call(&b, parcel(None)).await;
             assert_eq!(outcome, Outcome::Uncertain(fault), "{mode}");
         }
+    }
+    #[tokio::test]
+    async fn without_an_ack_the_arrival_is_enough() {
+        let comment = || Parcel {
+            ack: None,
+            message: message::comment("s-b2", [(1000, "やあ")]),
+            ..parcel(None)
+        };
+        let accepted = |text: &str, complete| Outcome::Accepted {
+            text: text.into(),
+            complete,
+        };
+        let exit = |code| Outcome::Uncertain(Fault::Exit(code));
+        for (mode, outcome) in [
+            ("", accepted("", true)),
+            ("reply", accepted("そうだね\n", true)),
+            ("binary", accepted("は\u{fffd}い\n", true)),
+            ("partial", accepted("途中まで\n", false)),
+            ("none", accepted("", false)),
+            ("fail", exit(Some(1))),
+            ("usage", exit(Some(2))),
+            ("signal", exit(None)),
+            ("long", Outcome::Uncertain(Fault::TooLong)),
+        ] {
+            let b = Bench::new("ack");
+            fs::write(b.0.join("comment-mode"), mode).unwrap();
+            assert_eq!(call(&b, comment()).await, outcome, "{mode}");
+            let args = b.read("args");
+            let args: Vec<_> = args.lines().collect();
+            assert_eq!(args[3..], ["--wait", "30", "-"], "{mode}");
+        }
+        let b = Bench::new("ack");
+        fs::write(b.0.join("comment-mode"), "hang").unwrap();
+        let mut a = b.adapter();
+        assert_eq!(a.linger(), Duration::from_secs(90));
+        (a.comment_wait, a.grace) = (1, Duration::ZERO);
+        let running = a.prepare(&comment()).unwrap().launch().unwrap();
+        assert_eq!(running.await, Outcome::Uncertain(Fault::Timeout));
+        // Whichever wait is the longer one decides how long to keep away.
+        a.comment_wait = 60;
+        assert_eq!(a.linger(), Duration::from_secs(105));
     }
     #[tokio::test]
     async fn a_hanging_program_is_killed_with_its_children() {

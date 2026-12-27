@@ -9,6 +9,9 @@ pub enum Delivery {
     Pending,
     Sending,
     Acknowledged,
+    /// Taken by the other side, which was not asked for an acknowledgement. Says nothing about
+    /// whether it was read.
+    Accepted,
     Failed,
     Unknown,
     Discarded,
@@ -59,6 +62,8 @@ impl Receipt {
 pub enum Outcome<'a> {
     /// Only a successful transport exit may supply an ACK.
     Reply(&'a str),
+    /// The transport proves that it arrived. Counts only where no ACK was asked for.
+    Accepted,
     /// Caller can prove that nothing was delivered.
     NotSent,
     Uncertain,
@@ -85,6 +90,8 @@ struct Floor {
 struct Flight {
     receipt: Receipt,
     ids: Vec<EventId>,
+    /// Whether nothing but its ACK ends it well.
+    ack: bool,
 }
 
 /// Keep one owner across seeks and analysis restarts. Event IDs must remain
@@ -299,24 +306,11 @@ impl Session {
         ids: Vec<EventId>,
         notices: u64,
     ) -> Result<Receipt, DispatchError> {
-        if scope != self.playback.scope() {
-            return Err(DispatchError::NotAllowed);
-        }
-        if self.blocked {
-            return Err(DispatchError::Blocked);
-        }
-        if self.flight.is_some() {
-            return Err(DispatchError::Busy);
-        }
+        self.idle(scope)?;
         if ids.is_empty() && notices == 0 {
             return Err(DispatchError::Empty);
         }
-        let number = self.number(&batch);
-        let reused = match number {
-            Some(n) => n <= self.used || n > self.issued,
-            None => self.batches.contains(&batch),
-        };
-        if reused || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+        if self.reused(&batch) || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
             return Err(DispatchError::Duplicate);
         }
         if ids.iter().any(|id| self.eligible(id).is_none()) {
@@ -327,11 +321,7 @@ impl Session {
             .checked_add(ids.len() as u64)
             .and_then(|n| n.checked_add(notices))
             .ok_or(DispatchError::Overflow)?;
-        match number {
-            Some(n) => self.used = n,
-            None if self.batches.len() >= FOREIGN_BATCHES => return Err(DispatchError::TooMany),
-            None => drop(self.batches.insert(batch.clone())),
-        }
+        self.consume(&batch)?;
         for id in &ids {
             if let Some(event) = self.pending.remove(id) {
                 self.attempt(&event, Delivery::Sending);
@@ -341,8 +331,59 @@ impl Session {
         self.flight = Some(Flight {
             receipt: receipt.clone(),
             ids,
+            ack: true,
         });
         Ok(receipt)
+    }
+    /// A delivery without events that asks for no ACK. It shares the one flight there is and
+    /// the batch identifiers, but takes no number of the sequence.
+    pub fn begin_comment(
+        &mut self,
+        scope: &Scope,
+        batch: BatchId,
+    ) -> Result<Receipt, DispatchError> {
+        self.idle(scope)?;
+        if self.reused(&batch) {
+            return Err(DispatchError::Duplicate);
+        }
+        self.consume(&batch)?;
+        let receipt = Receipt {
+            batch,
+            last: self.cursor,
+        };
+        self.flight = Some(Flight {
+            receipt: receipt.clone(),
+            ids: vec![],
+            ack: false,
+        });
+        Ok(receipt)
+    }
+    /// Whether anything may begin in this scope.
+    fn idle(&self, scope: &Scope) -> Result<(), DispatchError> {
+        if scope != self.playback.scope() {
+            return Err(DispatchError::NotAllowed);
+        }
+        if self.blocked {
+            return Err(DispatchError::Blocked);
+        }
+        if self.flight.is_some() {
+            return Err(DispatchError::Busy);
+        }
+        Ok(())
+    }
+    fn reused(&self, batch: &BatchId) -> bool {
+        match self.number(batch) {
+            Some(n) => n <= self.used || n > self.issued,
+            None => self.batches.contains(batch),
+        }
+    }
+    fn consume(&mut self, batch: &BatchId) -> Result<(), DispatchError> {
+        match self.number(batch) {
+            Some(n) => self.used = n,
+            None if self.batches.len() >= FOREIGN_BATCHES => return Err(DispatchError::TooMany),
+            None => drop(self.batches.insert(batch.clone())),
+        }
+        Ok(())
     }
 
     pub fn finish(
@@ -355,10 +396,11 @@ impl Session {
             return Err(DispatchError::WrongBatch);
         }
         let state = match outcome {
-            Outcome::Reply(reply) if current.receipt.matches(reply) => {
+            Outcome::Reply(reply) if current.ack && current.receipt.matches(reply) => {
                 self.cursor = current.receipt.last;
                 Delivery::Acknowledged
             }
+            Outcome::Accepted if !current.ack => Delivery::Accepted,
             Outcome::NotSent => Delivery::Failed,
             _ => {
                 self.blocked = true;

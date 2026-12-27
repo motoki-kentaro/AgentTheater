@@ -41,6 +41,9 @@ pub struct Sending {
 #[serde(rename_all = "snake_case")]
 pub enum End {
     Acknowledged,
+    /// Arrived, without an acknowledgement being asked for. Versions before this one take the
+    /// word for damage and refuse to start.
+    Accepted,
     NotSent,
     Unknown,
 }
@@ -449,6 +452,42 @@ mod tests {
             7,
             "one entry for the unknown one\n{text}"
         );
+    }
+    #[test]
+    fn an_accepted_delivery_is_finished_for_good() {
+        let d = Dir::new();
+        let mut j = d.open().unwrap();
+        // It takes no number of the sequence.
+        let comment = |batch: &str| Sending {
+            first: 3,
+            last: 2,
+            kinds: vec!["USER_COMMENT".into()],
+            ..sending(batch, "t")
+        };
+        j.begin(comment("1")).unwrap();
+        j.done("1", End::Accepted).unwrap();
+        for _ in 0..2 {
+            assert_eq!(j.standing("t", Duration::ZERO), Standing::Open);
+            j.size = BYTES + 1;
+            j.compact().unwrap();
+            drop(j);
+            j = d.open().unwrap();
+            assert_eq!(j.find("1").unwrap().end.unwrap().1, End::Accepted);
+        }
+        let text = fs::read_to_string(d.path()).unwrap();
+        assert!(text.contains("\"end\":\"accepted\""));
+        // Under way when the process ends, it is as unknown as any other.
+        j.begin(comment("2")).unwrap();
+        drop(j);
+        let j = d.open().unwrap();
+        assert_eq!(j.quarantine("t").unwrap().batch, "2");
+        drop(j);
+        // A version that does not know a word refuses to start, and leaves the file alone.
+        let json = r#"{"kind":"done","at":1,"batch":"2","end":"later"}"#;
+        let line = format!("{} {json}\n", hex(&Sha256::digest(json)[..4]));
+        fs::write(d.path(), &line).unwrap();
+        assert!(matches!(d.open(), Err(Error::Damaged(1))));
+        assert_eq!(fs::read_to_string(d.path()).unwrap(), line);
     }
     #[test]
     fn damage_is_never_repaired_but_an_unfinished_line_is_no_damage() {

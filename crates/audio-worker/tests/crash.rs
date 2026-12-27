@@ -81,6 +81,7 @@ async fn core() {
     let mut muse = MuseAdapter::new(dir.join("sdk"), dir.join("outbox")).unwrap();
     // The stand-in ends three seconds after it was started.
     (muse.wait, muse.grace) = (5, Duration::from_secs(1));
+    muse.comment_wait = 5;
     muse.overtime = Duration::ZERO;
     let adapter = Hold {
         muse,
@@ -398,4 +399,64 @@ async fn killed_after_the_record_of_the_answer() {
     let status = desk.command("").stderr(Stdio::null()).status().unwrap();
     assert!(!status.success());
     assert_eq!(fs::read(desk.0.join("muse.journal")).unwrap(), text);
+}
+
+/// Words of the viewer are as uncertain as anything else, and as certain once recorded.
+#[tokio::test]
+async fn killed_around_a_comment() {
+    let desk = Desk::new("ack").await;
+    let mut core = desk.core("").await;
+    core.open().await;
+    core.start(true).await;
+    desk.until("the header", || desk.story().len() == 3).await;
+    let say = async |core: &Core, digit: &str, text: &str| {
+        let ask = json!({"session_id":core.session,"target":TARGET,
+            "request_id":digit.repeat(32),"text":text});
+        assert_eq!(core.post("/api/joint/comment", ask).await.0, 202);
+    };
+    say(&core, "1", "ひみつの感想").await;
+    desk.until("the first", || desk.story().len() == 5).await;
+    core.kill();
+    // Taken and recorded: nothing is in doubt after another start.
+    fs::write(desk.0.join("comment-mode"), "hang").unwrap();
+    let mut core = desk.core("").await;
+    assert_eq!(core.target().await["state"], "open");
+    core.open().await;
+    core.start(true).await;
+    desk.until("the header", || desk.story().len() == 8).await;
+    say(&core, "2", "もうひとつ").await;
+    desk.until("the program", || desk.0.join("child").exists())
+        .await;
+    let program = desk.read("pid").trim().to_owned();
+    core.kill();
+    let core = desk.core("").await;
+    let t = core.target().await;
+    assert_eq!(
+        (&t["state"], &t["quarantine"]["kinds"]),
+        (&json!("quarantined"), &json!(["USER_COMMENT"]))
+    );
+    let story = desk.story();
+    assert_eq!(
+        story[1..],
+        [
+            "sending",
+            "acknowledged",
+            "sending",
+            "accepted",
+            "approved",
+            "sending",
+            "acknowledged",
+            "sending",
+            "unknown"
+        ]
+    );
+    assert_eq!(desk.read("comments").lines().count(), 2, "never sent again");
+    let journal = desk.read("muse.journal");
+    assert!(!journal.contains("ひみつ") && !journal.contains("もうひとつ"));
+    // The stand-in outlives its Core, and this test started it.
+    let group = format!("-{program}");
+    Command::new("kill")
+        .args(["-9", "--", &group])
+        .status()
+        .unwrap();
 }

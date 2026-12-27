@@ -15,7 +15,7 @@ pub(crate) use api::{Report, overlay, report};
 pub use context::*;
 pub use journal::{End, Error as JournalError, Journal, Sending, Standing};
 pub(crate) use link::*;
-pub use link::{COMMENT, COMMENTS, Comment};
+pub use link::{Author, COMMENT, COMMENTS, Comment, QUEUE, Said, UTTERANCE};
 pub use message::Kind as Notice;
 pub use muse::{MuseAdapter, PROGRAM, valid_target};
 
@@ -234,11 +234,11 @@ async fn deliver(
     mut plan: Box<Plan>,
 ) -> Result<bool, Reason> {
     let session = plan.session().to_owned();
-    let (receipt, pin) = (plan.receipt.clone(), plan.pin.clone());
+    let (receipt, pin, ack) = (plan.receipt.clone(), plan.pin.clone(), plan.ack());
     let batch = receipt.batch.as_str().to_owned();
     let mut parcel = Parcel {
         batch: batch.clone(),
-        ack: receipt.header(),
+        ack: ack.then(|| receipt.header()),
         message: std::mem::take(&mut plan.message),
         sheet: None,
         target: plan.target.clone(),
@@ -300,16 +300,18 @@ async fn deliver(
         }
     };
     let mut answer = match running.await {
-        Outcome::Reply(text) if receipt.matches(&text) => Ok(text),
-        Outcome::Reply(_) => Err(Fault::Ack),
+        Outcome::Reply(text) if ack && receipt.matches(&text) => Ok(Answered::Ack(text)),
+        Outcome::Accepted { text, complete } if !ack => Ok(Answered::Accepted { text, complete }),
         Outcome::Uncertain(fault) => Err(fault),
+        // Also an arrival without the ACK that was asked for.
+        Outcome::Reply(_) | Outcome::Accepted { .. } => Err(Fault::Ack),
     };
-    let end = if answer.is_ok() {
-        End::Acknowledged
-    } else {
-        End::Unknown
+    let end = match &answer {
+        Ok(Answered::Ack(_)) => End::Acknowledged,
+        Ok(Answered::Accepted { .. }) => End::Accepted,
+        Err(_) => End::Unknown,
     };
-    // An acknowledgement that could not be recorded would count as unknown after a restart,
+    // A good end that could not be recorded would count as unknown after a restart,
     // so it does now.
     if record(end).await.is_err() {
         answer = answer.and(Err(Fault::Journal));
