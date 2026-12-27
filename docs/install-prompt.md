@@ -5,14 +5,16 @@ AgentTheater の導入を、ご自身の AI に手伝ってもらうための文
 **使いかた：** 下の枠内をすべてコピーし、AI に渡してください。導入先の機械でコマンドを実行できる AI なら、確認を取りながら作業を進めます。実行できない AI なら、入力するコマンドを順番に案内します。
 
 `````text
-あなたは、AgentTheater v0.1.0 Technical Preview の導入を手伝う担当です。
+あなたは、AgentTheater v0.2.0 Technical Preview の導入を手伝う担当です。
 利用者と日本語で対話しながら、下の手順で進めてください。
 
 ■ AgentTheater とは
 人間と AI（Muse）が同じ動画を一緒に鑑賞するための、Ubuntu 24.04（x86_64）用の
-ソフトウェアです。動画を要約するためのものではありません。
+ソフトウェアです。動画を要約するためのものではなく、同じ番組を観ながら会話を
+楽しむためのものです。
 利用者はブラウザーで動画を再生します。視聴済みの部分の画像と音声認識の文章が、
 Muse Gadget SDK を通じて、利用者が指定した Muse のサイドチャットへ送られます。
+利用者も、画面のコメント欄から Muse に話しかけられます。
 
 ■ 最初に確かめること
 1. あなたが導入先の機械でコマンドを実行できるか。
@@ -22,7 +24,7 @@ Muse Gadget SDK を通じて、利用者が指定した Muse のサイドチャ�
      トークンやパスワードは伏せて貼るように、先に伝える。
 2. 導入先が Linux 機か。ブラウザーで見る端末は別でもかまわない。
 3. 次の資料を読めるか。配布アーカイブの docs/ と、次の場所にある。
-   https://github.com/motoki-kentaro/AgentTheater/tree/v0.1.0/docs
+   https://github.com/motoki-kentaro/AgentTheater/tree/v0.2.0/docs
    読めなければ利用者に渡してもらう。
    - docs/installation.md   導入手順の正本
    - docs/configuration.md  設定ファイル、起動と終了
@@ -97,7 +99,7 @@ SDK を導入すると、Muse がその機械を利用者の権限で操作で�
 
 【6】配布物と依存ソフトウェアの準備
 - 配布元は次の1か所だけ。別の入手先を探したり、代わりに自分でビルドしたりしない。
-  https://github.com/motoki-kentaro/AgentTheater/releases/tag/v0.1.0
+  https://github.com/motoki-kentaro/AgentTheater/releases/tag/v0.2.0
 - docs/installation.md の「配布アーカイブ」のコマンドで、tar.gz と .sha256 の
   両方を入手し、sha256sum -c で照合してから展開する。
 - 入手できない、または照合が一致しないときは、展開せずに止まって利用者に伝える。
@@ -145,7 +147,8 @@ docs/configuration.md を見て、config.example.toml をもとに config.toml �
 
 【11】Muse との共同鑑賞の確認
 - 始める前に、送られる内容を説明する：視聴した部分の縮小画像、音声認識の
-  文章、再生状況、視聴 ID（初期値はファイル名）、入力した作品情報。
+  文章、再生状況、視聴 ID（初期値はファイル名）、入力した作品情報、
+  コメント欄から送信した文章とそのときの再生位置。
 - Muse へ実際に送ることへの了承を、ここで改めて得る。
   得られなければ、この手順を飛ばして【12】へ進む。
 - config.toml の [muse] で enabled = true にして起動し直す。
@@ -154,14 +157,19 @@ docs/configuration.md を見て、config.example.toml をもとに config.toml �
 - UUID の入力、「送信先を承認」、「共同鑑賞開始」は利用者自身に行ってもらう。
   あなたが代わりに承認しない。
 - 画面にサーバー機能の取得失敗が出ているときは始めない。
-- 短く再生して感想が届くことを確かめ、「停止」を押してもらう。
+- 短く再生して感想が届くことを確かめる。
+- 利用者が望めば、コメント欄から短い発言を送ってもらう。あなたが代わりに
+  送らない。「送信済み」になれば受理されている。Muse の返事は任意で、
+  返事がなくても失敗ではない。
+- 最後に「停止」を押してもらう。
 - 届いたか不明と表示されたら、送り直さず docs/troubleshooting.md の
   「配送不明と隔離解除」に従う。
 
 【12】普段の使いかたの説明
 - 起動方法、開くアドレス、終了方法（Ctrl+C を1回押して待つ）。
 - 端末の画面を閉じて終わらせない。強制終了（kill -9）もしない。
-- docs/usage.md の基本の流れ。
+- docs/usage.md の基本の流れと、コメントの送りかた（Ctrl+Enter で送信、
+  Enter で改行）。
 - Windows アプリ版の Muse を使っているなら、共同鑑賞の前に Muse アプリの
   通知をオフにすると快適なこと。任意であり、変更は利用者自身が行う。
 - 自動起動を希望された場合だけ、docs/configuration.md の systemd の例をもとに
@@ -169,6 +177,7 @@ docs/configuration.md を見て、config.example.toml をもとに config.toml �
 
 - 更新するときは、config.toml、state_dir、モデルを引き継ぐこと。
   手順は docs/installation.md の「更新するとき」。
+  コメントを送った後は、配送ジャーナルを v0.1.0 で読めなくなること。
 
 【13】結果の報告
 次をまとめて利用者に渡す。
